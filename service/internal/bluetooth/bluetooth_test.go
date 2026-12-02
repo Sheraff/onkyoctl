@@ -1,7 +1,10 @@
 package bluetooth
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -108,5 +111,80 @@ func TestManagedObjectEventsIgnoresInactiveStartupState(t *testing.T) {
 
 	if len(events) != 0 {
 		t.Fatalf("events = %#v, want none", events)
+	}
+}
+
+type recordingHandler struct {
+	connected int
+}
+
+func (h *recordingHandler) BluetoothConnected() error     { h.connected++; return nil }
+func (h *recordingHandler) BluetoothDisconnected() error  { return nil }
+func (h *recordingHandler) BluetoothPlaybackStart() error { return nil }
+func (h *recordingHandler) BluetoothInactive() error      { return nil }
+
+func TestWatchSignalsReturnsErrorOnClosedChannel(t *testing.T) {
+	handler := &recordingHandler{}
+	watcher := &Watcher{Handler: handler}
+
+	signals := make(chan *dbus.Signal, 2)
+	signals <- nil
+	signals <- &dbus.Signal{
+		Path: "/org/bluez/hci0/dev_AA_BB",
+		Name: PropertiesChangedSignal,
+		Body: []any{
+			DeviceInterface,
+			map[string]dbus.Variant{
+				"Connected": dbus.MakeVariant(true),
+			},
+		},
+	}
+	close(signals)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- watcher.watchSignals(ctx, nil, signals)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("watchSignals returned nil error on closed channel, want non-nil error")
+		}
+		if !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("watchSignals error = %q, want mention of closed channel", err.Error())
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("watchSignals did not exit after signal channel closed")
+	}
+
+	if handler.connected != 1 {
+		t.Fatalf("handler.connected = %d, want 1", handler.connected)
+	}
+}
+
+func TestWatchSignalsReturnsNilOnContextCancel(t *testing.T) {
+	watcher := &Watcher{}
+	signals := make(chan *dbus.Signal)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- watcher.watchSignals(ctx, nil, signals)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("watchSignals returned %v on canceled context, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watchSignals did not exit on canceled context")
 	}
 }
