@@ -71,6 +71,11 @@ func TestHelpExitsZeroAndPrintsGroupedScreenToStdout(t *testing.T) {
 		{"serve", "--help"},
 		{"airplay", "-h"},
 		{"help", "status"},
+		{"help", "--json"},
+		{"--json", "help"},
+		{"--help", "--json"},
+		{"--json", "-h"},
+		{"status", "--json", "--help"},
 		{"--config", "/nonexistent/does-not-exist.toml", "status", "--help"},
 		{"--config=/nonexistent/does-not-exist.toml", "help"},
 	}
@@ -122,6 +127,7 @@ func TestInvalidArgsPrintUsageToStderrAndExitTwo(t *testing.T) {
 		{"--config="},
 		{"serve", "extra"},
 		{"help", "bogus"},
+		{"help", "status", "extra"},
 	}
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -135,6 +141,9 @@ func TestInvalidArgsPrintUsageToStderrAndExitTwo(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), "Usage:") {
 				t.Fatalf("stderr = %q, want usage text", stderr.String())
+			}
+			if len(args) == 3 && args[0] == "help" && !strings.Contains(stderr.String(), `"extra"`) {
+				t.Fatalf("stderr = %q, want unexpected extra argument quoted", stderr.String())
 			}
 		})
 	}
@@ -150,7 +159,6 @@ func TestJSONFlagRejectedOutsideStatus(t *testing.T) {
 		{"serve", "--json"},
 		{"airplay", "playback-start", "--json"},
 		{"bluetooth", "inactive", "--json"},
-		{"help", "--json"},
 		{"--json"},
 	}
 	for _, args := range cases {

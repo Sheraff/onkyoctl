@@ -48,15 +48,15 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	switch args[0] {
 	case "help":
-		if flags.jsonOutput {
-			fmt.Fprintln(stderr, "--json is only supported with status")
-			return 2
-		}
 		if len(args) == 1 || (len(args) == 2 && isKnownCommand(args[1])) {
 			printUsage(stdout)
 			return 0
 		}
-		fmt.Fprintf(stderr, "help does not accept %q\n", args[1])
+		if len(args) > 2 {
+			fmt.Fprintf(stderr, "help does not accept %q\n", args[2])
+		} else {
+			fmt.Fprintf(stderr, "help does not accept %q\n", args[1])
+		}
 		printUsage(stderr)
 		return 2
 	case "serve":
@@ -339,7 +339,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Options:")
 	fmt.Fprintln(w, "  --config PATH                      Config file (works across commands;")
-	fmt.Fprintf(w, "                                     default: %s)\n", config.DefaultConfigPath)
-	fmt.Fprintf(w, "                                     Falls back to %s\n", defaultSocket)
+	fmt.Fprintf(w, "                                     default: %s).\n", config.DefaultConfigPath)
+	fmt.Fprintf(w, "                                     If missing, uses %s\n", defaultSocket)
+	fmt.Fprintln(w, "  --json                             Print JSON output (status only)")
 	fmt.Fprintln(w, "  -h, --help, help                   Show this help message")
 }
