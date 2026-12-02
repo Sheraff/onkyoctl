@@ -45,6 +45,12 @@ type Options struct {
 	ResponseTimeout func(gapMS int, codeCount int) time.Duration
 }
 
+type Status struct {
+	Device      string `json:"device,omitempty"`
+	ReadyBanner string `json:"ready_banner,omitempty"`
+	SafeMode    *bool  `json:"safe_mode,omitempty"`
+}
+
 type Client struct {
 	device          string
 	baud            int
@@ -55,6 +61,10 @@ type Client struct {
 
 	mu   sync.Mutex
 	port Port
+
+	statusMu    sync.RWMutex
+	readyBanner string
+	safeMode    *bool
 }
 
 func New(opts Options) *Client {
@@ -194,6 +204,23 @@ func (c *Client) SendSequence(ctx context.Context, gapMS int, codes []string) er
 	return fmt.Errorf("unexpected serial response: %s", response)
 }
 
+func (c *Client) Status() Status {
+	c.statusMu.RLock()
+	readyBanner := c.readyBanner
+	var safeMode *bool
+	if c.safeMode != nil {
+		v := *c.safeMode
+		safeMode = &v
+	}
+	c.statusMu.RUnlock()
+
+	return Status{
+		Device:      c.device,
+		ReadyBanner: readyBanner,
+		SafeMode:    safeMode,
+	}
+}
+
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -244,6 +271,7 @@ func (c *Client) waitForReady(ctx context.Context, timeout time.Duration) error 
 		}
 		c.logger.Printf("serial startup: %s", line)
 		if isSupportedReadyLine(line) {
+			c.recordReadyBanner(line)
 			return nil
 		}
 		if strings.HasPrefix(line, "READY") {
@@ -267,6 +295,7 @@ func (c *Client) readResponse(ctx context.Context, timeout time.Duration) (strin
 			continue
 		}
 		if isSupportedReadyLine(line) {
+			c.recordReadyBanner(line)
 			continue
 		}
 		if strings.HasPrefix(line, "READY") {
@@ -282,6 +311,22 @@ func (c *Client) readResponse(ctx context.Context, timeout time.Duration) (strin
 
 func isSupportedReadyLine(line string) bool {
 	return line == readyLineSafeOff || line == readyLineSafeOn
+}
+
+func (c *Client) recordReadyBanner(line string) {
+	var safe bool
+	switch line {
+	case readyLineSafeOn:
+		safe = true
+	case readyLineSafeOff:
+		safe = false
+	default:
+		return
+	}
+	c.statusMu.Lock()
+	c.readyBanner = line
+	c.safeMode = &safe
+	c.statusMu.Unlock()
 }
 
 func (c *Client) readLine(ctx context.Context, timeout time.Duration) (string, error) {
@@ -306,6 +351,10 @@ func (c *Client) readLine(ctx context.Context, timeout time.Duration) (string, e
 }
 
 func (c *Client) closeLocked() error {
+	c.statusMu.Lock()
+	c.readyBanner = ""
+	c.safeMode = nil
+	c.statusMu.Unlock()
 	if c.port == nil {
 		return nil
 	}

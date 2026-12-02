@@ -56,11 +56,13 @@ type LastCommand struct {
 }
 
 type Status struct {
-	AirPlayPlaying     bool         `json:"airplay_playing"`
-	BluetoothConnected bool         `json:"bluetooth_connected"`
-	BluetoothPlaying   bool         `json:"bluetooth_playing"`
-	PowerOffPending    bool         `json:"power_off_pending"`
-	LastCommand        *LastCommand `json:"last_command,omitempty"`
+	AirPlayPlaying           bool         `json:"airplay_playing"`
+	BluetoothConnected       bool         `json:"bluetooth_connected"`
+	BluetoothPlaying         bool         `json:"bluetooth_playing"`
+	PowerOffPending          bool         `json:"power_off_pending"`
+	PowerOffAt               *time.Time   `json:"power_off_at,omitempty"`
+	PowerOffRemainingSeconds *int         `json:"power_off_remaining_seconds,omitempty"`
+	LastCommand              *LastCommand `json:"last_command,omitempty"`
 }
 
 type Controller struct {
@@ -96,6 +98,8 @@ type Controller struct {
 	bluetoothPlaying   bool
 	powerOffPending    bool
 	powerOffTimer      Timer
+	powerOffAt         time.Time
+	powerOffGen        uint64
 	lastCommand        *LastCommand
 	closed             bool
 }
@@ -202,6 +206,16 @@ func (c *Controller) Status() Status {
 		BluetoothConnected: c.bluetoothConnected,
 		BluetoothPlaying:   c.bluetoothPlaying,
 		PowerOffPending:    c.powerOffPending,
+	}
+	if c.powerOffPending && !c.powerOffAt.IsZero() {
+		at := c.powerOffAt
+		status.PowerOffAt = &at
+		remaining := c.powerOffAt.Sub(c.nowFunc())
+		secs := 0
+		if remaining > 0 {
+			secs = int(remaining.Round(time.Second) / time.Second)
+		}
+		status.PowerOffRemainingSeconds = &secs
 	}
 	if c.lastCommand != nil {
 		cp := *c.lastCommand
@@ -364,13 +378,19 @@ func (c *Controller) startPowerOffTimerIfInactiveLocked() {
 		c.powerOffTimer.Stop()
 		c.powerOffTimer = nil
 	}
-	c.powerOffPending = true
+	c.powerOffGen++
+	gen := c.powerOffGen
 	delay := c.powerOffDelay
+	c.powerOffPending = true
+	c.powerOffAt = c.nowFunc().Add(delay)
 	c.logger.Printf("controller: power-off timer started for %s", delay)
-	c.powerOffTimer = c.afterFunc(delay, c.powerOffTimerExpired)
+	c.powerOffTimer = c.afterFunc(delay, func() {
+		c.powerOffTimerExpired(gen)
+	})
 }
 
 func (c *Controller) cancelPowerOffTimerLocked() {
+	c.powerOffGen++
 	if c.powerOffTimer != nil {
 		c.powerOffTimer.Stop()
 		c.powerOffTimer = nil
@@ -379,21 +399,22 @@ func (c *Controller) cancelPowerOffTimerLocked() {
 		c.logger.Printf("controller: power-off timer cancelled")
 	}
 	c.powerOffPending = false
+	c.powerOffAt = time.Time{}
 }
 
-func (c *Controller) powerOffTimerExpired() {
+func (c *Controller) powerOffTimerExpired(gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.powerOffTimer = nil
-	if c.closed {
+	if c.closed || gen != c.powerOffGen {
 		return
 	}
+	c.powerOffTimer = nil
+	c.powerOffAt = time.Time{}
+	c.powerOffPending = false
 	if c.airPlayPlaying || c.bluetoothPlaying {
-		c.powerOffPending = false
 		c.logger.Printf("controller: power-off timer expired but playback is active")
 		return
 	}
-	c.powerOffPending = false
 	c.logger.Printf("controller: power-off timer expired; queuing off")
 	if err := c.enqueueAutoOffLocked(); err != nil {
 		c.logger.Printf("controller: queue off failed: %v", err)

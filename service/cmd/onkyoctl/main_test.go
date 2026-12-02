@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
 	"onkyoctl/service/internal/controller"
+	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
 )
 
@@ -70,7 +73,10 @@ func TestHelpExitsZeroAndPrintsGroupedScreenToStdout(t *testing.T) {
 		{"volume", "--help"},
 		{"serve", "--help"},
 		{"airplay", "-h"},
+		{"version", "--help"},
+		{"--version", "--help"},
 		{"help", "status"},
+		{"help", "version"},
 		{"help", "--json"},
 		{"--json", "help"},
 		{"--help", "--json"},
@@ -105,6 +111,7 @@ func TestHelpExitsZeroAndPrintsGroupedScreenToStdout(t *testing.T) {
 				"--config PATH",
 				"/etc/onkyoctl/config.toml",
 				"/run/onkyoctl/onkyoctl.sock",
+				"--version, version",
 			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("help output missing %q:\n%s", want, out)
@@ -128,6 +135,8 @@ func TestInvalidArgsPrintUsageToStderrAndExitTwo(t *testing.T) {
 		{"serve", "extra"},
 		{"help", "bogus"},
 		{"help", "status", "extra"},
+		{"version", "extra"},
+		{"--version", "extra"},
 	}
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -159,6 +168,10 @@ func TestJSONFlagRejectedOutsideStatus(t *testing.T) {
 		{"serve", "--json"},
 		{"airplay", "playback-start", "--json"},
 		{"bluetooth", "inactive", "--json"},
+		{"version", "--json"},
+		{"--json", "version"},
+		{"--version", "--json"},
+		{"--json", "--version"},
 		{"--json"},
 	}
 	for _, args := range cases {
@@ -364,7 +377,161 @@ func TestUnreachableDaemonPrintsFriendlyError(t *testing.T) {
 	}
 }
 
-func startCLITestDaemon(t *testing.T, ctl *controller.Controller) string {
+func TestVersionCommandAndFlag(t *testing.T) {
+	orig := readBuildInfo
+	t.Cleanup(func() { readBuildInfo = orig })
+
+	t.Run("full VCS info clean", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				GoVersion: "go1.24.0",
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "0123456789abcdef0123456789abcdef01234567"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			}, true
+		}
+		for _, args := range [][]string{
+			{"version"},
+			{"--version"},
+			{"--config", "/nonexistent/does-not-exist.toml", "version"},
+			{"--config=/nonexistent/does-not-exist.toml", "--version"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := run(args, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("run(%v) = %d, want 0 (stderr=%q)", args, code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("run(%v) stderr = %q, want empty", args, stderr.String())
+			}
+			want := "onkyoctl 0123456789ab (go1.24.0)\n"
+			if stdout.String() != want {
+				t.Fatalf("run(%v) stdout = %q, want %q", args, stdout.String(), want)
+			}
+		}
+	})
+
+	t.Run("full VCS info dirty", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				GoVersion: "go1.24.1",
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abcdef1234567890"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			}, true
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"--version"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(--version) = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		want := "onkyoctl abcdef123456-dirty (go1.24.1)\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+
+	t.Run("missing VCS info falls back to unknown", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{GoVersion: "go1.24.2"}, true
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(version) = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		want := "onkyoctl unknown (go1.24.2)\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+
+	t.Run("unavailable BuildInfo falls back to unknown", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return nil, false
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(version) = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		want := fmt.Sprintf("onkyoctl unknown (%s)\n", runtime.Version())
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+}
+
+type cliSerialStatusProvider struct {
+	status serialri.Status
+}
+
+func (p cliSerialStatusProvider) Status() serialri.Status { return p.status }
+
+type cliBluetoothStateProvider struct {
+	state string
+}
+
+func (p cliBluetoothStateProvider) TransportState() string { return p.state }
+
+func TestStatusWithEnrichedDaemonFields(t *testing.T) {
+	ctl := controller.New(controller.Options{
+		PowerOffCodes: []string{"0x0DA"},
+		PowerOffDelay: 90 * time.Second,
+	})
+	defer ctl.Close()
+
+	if err := ctl.BluetoothConnected(); err != nil {
+		t.Fatalf("BluetoothConnected: %v", err)
+	}
+
+	safeOn := true
+	cfgPath := startCLITestDaemon(
+		t,
+		ctl,
+		socketapi.WithSerialStatus(cliSerialStatusProvider{status: serialri.Status{
+			Device:      "/dev/serial/by-id/usb-Arduino-if00",
+			ReadyBanner: "READY onkyo-ri seq-v1 safe=1",
+			SafeMode:    &safeOn,
+		}}),
+		socketapi.WithBluetoothTransportState(cliBluetoothStateProvider{state: "idle"}),
+	)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--config", cfgPath, "status", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status --json failed: code=%d stderr=%q", code, stderr.String())
+	}
+	var got socketapi.Status
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal Status: %v", err)
+	}
+	if !got.BluetoothConnected || !got.PowerOffPending || got.PowerOffAt == nil || got.PowerOffRemainingSeconds == nil {
+		t.Fatalf("unexpected controller status fields: %#v", got)
+	}
+	if got.BluetoothTransportState != "idle" {
+		t.Fatalf("BluetoothTransportState = %q, want idle", got.BluetoothTransportState)
+	}
+	if got.Serial == nil || got.Serial.Device != "/dev/serial/by-id/usb-Arduino-if00" || got.Serial.SafeMode == nil || !*got.Serial.SafeMode {
+		t.Fatalf("Serial = %#v, want device and safe=1", got.Serial)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--config", cfgPath, "status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status failed: code=%d stderr=%q", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"Bluetooth:     connected (idle)",
+		"Power-off:     firing in ",
+		"Serial:        /dev/serial/by-id/usb-Arduino-if00 (safe=1)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("human status output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func startCLITestDaemon(t *testing.T, ctl *controller.Controller, opts ...socketapi.ServerOption) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "ok-")
 	if err != nil {
@@ -376,7 +543,7 @@ func startCLITestDaemon(t *testing.T, ctl *controller.Controller) string {
 	cfgPath := writeSocketConfig(t, dir, socketPath)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	server := socketapi.NewServer(socketPath, ctl, nil)
+	server := socketapi.NewServer(socketPath, ctl, nil, opts...)
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- server.Serve(ctx)

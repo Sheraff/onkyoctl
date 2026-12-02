@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,8 @@ import (
 	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
 )
+
+var readBuildInfo = debug.ReadBuildInfo
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -38,6 +42,19 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 		printUsage(stdout)
 		return 0
 	}
+	if flags.version {
+		if flags.jsonOutput {
+			fmt.Fprintln(stderr, "--json is only supported with status")
+			return 2
+		}
+		if len(args) != 0 {
+			fmt.Fprintln(stderr, "--version does not accept positional arguments")
+			printUsage(stderr)
+			return 2
+		}
+		fmt.Fprintln(stdout, versionString())
+		return 0
+	}
 	if len(args) == 0 {
 		if flags.jsonOutput {
 			fmt.Fprintln(stderr, "--json is only supported with status")
@@ -47,6 +64,18 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "version":
+		if flags.jsonOutput {
+			fmt.Fprintln(stderr, "--json is only supported with status")
+			return 2
+		}
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "version does not accept positional arguments")
+			printUsage(stderr)
+			return 2
+		}
+		fmt.Fprintln(stdout, versionString())
+		return 0
 	case "help":
 		if len(args) == 1 || (len(args) == 2 && isKnownCommand(args[1])) {
 			printUsage(stdout)
@@ -124,9 +153,10 @@ func serve(configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var watcher *bluetooth.Watcher
 	var wg sync.WaitGroup
 	if cfg.BluetoothUseTransportState || cfg.WakeOnBluetoothConnect {
-		watcher := &bluetooth.Watcher{
+		watcher = &bluetooth.Watcher{
 			Handler:           ctl,
 			UseTransportState: cfg.BluetoothUseTransportState,
 			Logger:            logger,
@@ -142,7 +172,13 @@ func serve(configPath string) error {
 		logger.Printf("bluetooth watcher disabled by config")
 	}
 
-	server := socketapi.NewServer(cfg.SocketPath, ctl, logger)
+	serverOpts := []socketapi.ServerOption{
+		socketapi.WithSerialStatus(serialClient),
+	}
+	if watcher != nil {
+		serverOpts = append(serverOpts, socketapi.WithBluetoothTransportState(watcher))
+	}
+	server := socketapi.NewServer(cfg.SocketPath, ctl, logger, serverOpts...)
 	err = server.Serve(ctx)
 	stop()
 	wg.Wait()
@@ -270,6 +306,7 @@ type cliFlags struct {
 	configExplicit bool
 	jsonOutput     bool
 	help           bool
+	version        bool
 }
 
 func parseFlags(args []string) ([]string, cliFlags, error) {
@@ -282,6 +319,8 @@ func parseFlags(args []string) ([]string, cliFlags, error) {
 		switch {
 		case arg == "-h" || arg == "--help":
 			return nil, cliFlags{help: true}, nil
+		case arg == "--version":
+			flags.version = true
 		case arg == "--json":
 			flags.jsonOutput = true
 		case arg == "--config":
@@ -311,9 +350,46 @@ func parseFlags(args []string) ([]string, cliFlags, error) {
 	return clean, flags, nil
 }
 
+func versionString() string {
+	info, ok := readBuildInfo()
+	return formatVersion(info, ok)
+}
+
+func formatVersion(info *debug.BuildInfo, ok bool) string {
+	revision := "unknown"
+	goVersion := runtime.Version()
+	if ok && info != nil {
+		if info.GoVersion != "" {
+			goVersion = info.GoVersion
+		}
+		var vcsRev string
+		var vcsModified bool
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				vcsRev = strings.TrimSpace(setting.Value)
+			case "vcs.modified":
+				vcsModified = setting.Value == "true"
+			}
+		}
+		if vcsRev != "" {
+			if len(vcsRev) > 12 {
+				vcsRev = vcsRev[:12]
+			}
+			if vcsModified {
+				vcsRev += "-dirty"
+			}
+			revision = vcsRev
+		} else if info.Main.Version != "" && info.Main.Version != "(devel)" {
+			revision = info.Main.Version
+		}
+	}
+	return fmt.Sprintf("onkyoctl %s (%s)", revision, goVersion)
+}
+
 func isKnownCommand(name string) bool {
 	switch name {
-	case "status", "wake", "off", "volume", "serve", "airplay", "bluetooth", "help":
+	case "status", "wake", "off", "volume", "serve", "airplay", "bluetooth", "version", "help":
 		return true
 	default:
 		return false
@@ -342,5 +418,6 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "                                     default: %s).\n", config.DefaultConfigPath)
 	fmt.Fprintf(w, "                                     If missing, uses %s\n", defaultSocket)
 	fmt.Fprintln(w, "  --json                             Print JSON output (status only)")
+	fmt.Fprintln(w, "  --version, version                 Show version information")
 	fmt.Fprintln(w, "  -h, --help, help                   Show this help message")
 }

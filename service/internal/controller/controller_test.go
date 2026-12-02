@@ -360,8 +360,176 @@ func TestStatusJSONKeepsAllBooleansAndOmitsNilLastCommand(t *testing.T) {
 			t.Fatalf("JSON %q = %#v, want false", key, val)
 		}
 	}
-	if _, ok := fields["last_command"]; ok {
-		t.Fatalf("JSON %s unexpectedly included last_command", string(data))
+	for _, key := range []string{"last_command", "power_off_at", "power_off_remaining_seconds"} {
+		if _, ok := fields[key]; ok {
+			t.Fatalf("JSON %s unexpectedly included %s", string(data), key)
+		}
+	}
+}
+
+func TestPowerOffCountdownLifecycle(t *testing.T) {
+	sender := newRecordingSender()
+	clock := &fakeClock{}
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		nowMu.Lock()
+		now = ts
+		nowMu.Unlock()
+	}
+
+	ctl := New(Options{
+		Sender:                 sender,
+		WakeCodes:              testWakeCodes,
+		WakeGapMS:              testWakeGapMS,
+		PowerOffCodes:          []string{"0x0DA"},
+		PowerOffGapMS:          0,
+		PowerOffDelay:          90 * time.Second,
+		WakeOnBluetoothConnect: true,
+		WakeOnPlaybackStart:    true,
+		AfterFunc:              clock.AfterFunc,
+		Now:                    getNow,
+	})
+	defer ctl.Close()
+
+	// Initially not pending.
+	st := ctl.Status()
+	if st.PowerOffPending || st.PowerOffAt != nil || st.PowerOffRemainingSeconds != nil {
+		t.Fatalf("initial status = %#v, want no power-off countdown", st)
+	}
+
+	// Start timer at t0 -> fires at t0+90s.
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive: %v", err)
+	}
+	wantAt := now.Add(90 * time.Second)
+	st = ctl.Status()
+	if !st.PowerOffPending || st.PowerOffAt == nil || !st.PowerOffAt.Equal(wantAt) {
+		t.Fatalf("status after inactive = %#v, want PowerOffAt=%v", st, wantAt)
+	}
+	if st.PowerOffRemainingSeconds == nil || *st.PowerOffRemainingSeconds != 90 {
+		t.Fatalf("PowerOffRemainingSeconds = %v, want 90", st.PowerOffRemainingSeconds)
+	}
+
+	// Mutating returned pointers must not mutate controller state.
+	*st.PowerOffAt = time.Unix(0, 0)
+	*st.PowerOffRemainingSeconds = 999
+	st = ctl.Status()
+	if !st.PowerOffAt.Equal(wantAt) || *st.PowerOffRemainingSeconds != 90 {
+		t.Fatalf("internal countdown mutated: got %#v", st)
+	}
+
+	// Advance 5.6s -> 84.4s remaining -> rounds to 84.
+	setNow(now.Add(5600 * time.Millisecond))
+	st = ctl.Status()
+	if st.PowerOffRemainingSeconds == nil || *st.PowerOffRemainingSeconds != 84 {
+		t.Fatalf("PowerOffRemainingSeconds = %v, want 84", st.PowerOffRemainingSeconds)
+	}
+
+	// Advance past deadline -> clamped to 0 (and present in JSON).
+	setNow(wantAt.Add(5 * time.Second))
+	st = ctl.Status()
+	if st.PowerOffRemainingSeconds == nil || *st.PowerOffRemainingSeconds != 0 {
+		t.Fatalf("PowerOffRemainingSeconds past deadline = %v, want 0", st.PowerOffRemainingSeconds)
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if _, ok := fields["power_off_at"]; !ok {
+		t.Fatalf("JSON %s missing power_off_at", string(data))
+	}
+	if gotRem, ok := fields["power_off_remaining_seconds"].(float64); !ok || gotRem != 0 {
+		t.Fatalf("JSON power_off_remaining_seconds = %#v, want 0", fields["power_off_remaining_seconds"])
+	}
+
+	// Restart timer via BluetoothConnected -> new deadline.
+	t1 := wantAt.Add(10 * time.Second)
+	setNow(t1)
+	firstTimer := clock.last(t)
+	if err := ctl.BluetoothConnected(); err != nil {
+		t.Fatalf("BluetoothConnected: %v", err)
+	}
+	sender.wait(t)
+	wantAt2 := t1.Add(90 * time.Second)
+	st = ctl.Status()
+	if !st.PowerOffPending || st.PowerOffAt == nil || !st.PowerOffAt.Equal(wantAt2) || st.PowerOffRemainingSeconds == nil || *st.PowerOffRemainingSeconds != 90 {
+		t.Fatalf("status after restart = %#v, want PowerOffAt=%v rem=90", st, wantAt2)
+	}
+	// Simulate a superseded callback that had already fired before Stop() ran.
+	firstTimer.f()
+	sender.assertNoSequence(t)
+	st = ctl.Status()
+	if !st.PowerOffPending || st.PowerOffAt == nil || !st.PowerOffAt.Equal(wantAt2) {
+		t.Fatalf("superseded timer callback clobbered active timer: %#v", st)
+	}
+
+	// Cancel timer via playback start -> clears PowerOffAt and remaining.
+	if err := ctl.AirPlayPlaybackStart(); err != nil {
+		t.Fatalf("AirPlayPlaybackStart: %v", err)
+	}
+	sender.wait(t)
+	st = ctl.Status()
+	if st.PowerOffPending || st.PowerOffAt != nil || st.PowerOffRemainingSeconds != nil {
+		t.Fatalf("status after cancel = %#v, want cleared countdown", st)
+	}
+
+	// Start again and expire -> clears PowerOffAt and remaining.
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive: %v", err)
+	}
+	clock.last(t).Fire()
+	sender.wait(t)
+	st = ctl.Status()
+	if st.PowerOffPending || st.PowerOffAt != nil || st.PowerOffRemainingSeconds != nil {
+		t.Fatalf("status after expire = %#v, want cleared countdown", st)
+	}
+
+	// Start again and Close -> clears PowerOffAt and remaining.
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive: %v", err)
+	}
+	ctl.Close()
+	st = ctl.Status()
+	if st.PowerOffPending || st.PowerOffAt != nil || st.PowerOffRemainingSeconds != nil {
+		t.Fatalf("status after Close = %#v, want cleared countdown", st)
+	}
+}
+
+func TestPowerOffCountdownZeroDelay(t *testing.T) {
+	sender := newRecordingSender()
+	clock := &fakeClock{}
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	ctl := New(Options{
+		Sender:        sender,
+		PowerOffCodes: []string{"0x0DA"},
+		PowerOffDelay: 0,
+		AfterFunc:     clock.AfterFunc,
+		Now:           func() time.Time { return now },
+	})
+	defer ctl.Close()
+
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive: %v", err)
+	}
+	st := ctl.Status()
+	if !st.PowerOffPending {
+		t.Fatalf("PowerOffPending = false, want true")
+	}
+	if st.PowerOffAt == nil || !st.PowerOffAt.Equal(now) {
+		t.Fatalf("PowerOffAt = %v, want %v", st.PowerOffAt, now)
+	}
+	if st.PowerOffRemainingSeconds == nil || *st.PowerOffRemainingSeconds != 0 {
+		t.Fatalf("PowerOffRemainingSeconds = %v, want 0", st.PowerOffRemainingSeconds)
 	}
 }
 
