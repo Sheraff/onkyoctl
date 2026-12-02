@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -30,6 +31,24 @@ type Watcher struct {
 	Handler           Handler
 	UseTransportState bool
 	Logger            *log.Logger
+
+	mu             sync.RWMutex
+	transportState string
+}
+
+func (w *Watcher) TransportState() string {
+	if !w.UseTransportState {
+		return ""
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.transportState
+}
+
+func (w *Watcher) setTransportState(state string) {
+	w.mu.Lock()
+	w.transportState = state
+	w.mu.Unlock()
 }
 
 type EventKind string
@@ -118,6 +137,8 @@ func (w *Watcher) seedState(logger *log.Logger, conn *dbus.Conn) error {
 func (w *Watcher) managedObjectEvents(objects managedObjects) []Event {
 	var connected *Event
 	var playback *Event
+	var bestTransportState string
+	bestTransportPriority := 0
 
 	for path, ifaces := range objects {
 		if props, ok := ifaces[DeviceInterface]; ok {
@@ -135,12 +156,23 @@ func (w *Watcher) managedObjectEvents(objects managedObjects) []Event {
 		if props, ok := ifaces[MediaTransportInterface]; ok {
 			if stateValue, ok := props["State"]; ok {
 				state, ok := stateValue.Value().(string)
-				if ok && (state == "pending" || state == "active") {
+				if !ok {
+					continue
+				}
+				if p := transportStatePriority(state); p > bestTransportPriority {
+					bestTransportPriority = p
+					bestTransportState = state
+				}
+				if (state == "pending" || state == "active") && (playback == nil || transportStatePriority(state) > transportStatePriority(playback.State)) {
 					event := Event{Kind: EventPlaybackStarted, Path: string(path), State: state}
 					playback = &event
 				}
 			}
 		}
+	}
+
+	if w.UseTransportState {
+		w.setTransportState(bestTransportState)
 	}
 
 	if playback != nil {
@@ -152,7 +184,23 @@ func (w *Watcher) managedObjectEvents(objects managedObjects) []Event {
 	return nil
 }
 
+func transportStatePriority(state string) int {
+	switch state {
+	case "active":
+		return 3
+	case "pending":
+		return 2
+	case "idle":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (w *Watcher) handleSignal(logger *log.Logger, signal *dbus.Signal) {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
 	if signal.Name != PropertiesChangedSignal || len(signal.Body) < 2 {
 		return
 	}
@@ -182,6 +230,14 @@ func (w *Watcher) handleSignal(logger *log.Logger, signal *dbus.Signal) {
 }
 
 func (w *Watcher) dispatch(event Event) error {
+	switch event.Kind {
+	case EventDeviceDisconnected:
+		w.setTransportState("")
+	case EventPlaybackStarted, EventPlaybackInactive:
+		if w.UseTransportState && event.State != "" {
+			w.setTransportState(event.State)
+		}
+	}
 	if w.Handler == nil {
 		return nil
 	}

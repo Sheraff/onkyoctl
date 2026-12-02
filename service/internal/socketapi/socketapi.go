@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"onkyoctl/service/internal/controller"
+	"onkyoctl/service/internal/serialri"
 )
 
 type Request struct {
@@ -26,25 +27,61 @@ type Request struct {
 	Steps     int    `json:"steps,omitempty"`
 }
 
+type Status struct {
+	controller.Status
+	Serial                  *serialri.Status `json:"serial,omitempty"`
+	BluetoothTransportState string           `json:"bluetooth_transport_state,omitempty"`
+}
+
 type Response struct {
-	OK     bool               `json:"ok"`
-	Error  string             `json:"error,omitempty"`
-	Status *controller.Status `json:"status,omitempty"`
+	OK     bool    `json:"ok"`
+	Error  string  `json:"error,omitempty"`
+	Status *Status `json:"status,omitempty"`
+}
+
+type SerialStatusProvider interface {
+	Status() serialri.Status
+}
+
+type BluetoothTransportStateProvider interface {
+	TransportState() string
+}
+
+type ServerOption func(*Server)
+
+func WithSerialStatus(provider SerialStatusProvider) ServerOption {
+	return func(s *Server) {
+		s.serialStatus = provider
+	}
+}
+
+func WithBluetoothTransportState(provider BluetoothTransportStateProvider) ServerOption {
+	return func(s *Server) {
+		s.bluetoothTransportState = provider
+	}
 }
 
 const socketMode os.FileMode = 0o666
 
 type Server struct {
-	path       string
-	controller *controller.Controller
-	logger     *log.Logger
+	path                    string
+	controller              *controller.Controller
+	logger                  *log.Logger
+	serialStatus            SerialStatusProvider
+	bluetoothTransportState BluetoothTransportStateProvider
 }
 
-func NewServer(path string, ctl *controller.Controller, logger *log.Logger) *Server {
+func NewServer(path string, ctl *controller.Controller, logger *log.Logger, opts ...ServerOption) *Server {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	return &Server{path: path, controller: ctl, logger: logger}
+	s := &Server{path: path, controller: ctl, logger: logger}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -105,7 +142,7 @@ func (s *Server) Dispatch(req Request) Response {
 		case "volume":
 			return fromError(s.controller.Volume(req.Direction, req.Steps))
 		case "status":
-			status := s.controller.Status()
+			status := s.status()
 			return Response{OK: true, Status: &status}
 		default:
 			return Response{OK: false, Error: "unknown command"}
@@ -134,6 +171,22 @@ func (s *Server) Dispatch(req Request) Response {
 		}
 	}
 	return Response{OK: false, Error: "unknown source event"}
+}
+
+func (s *Server) status() Status {
+	status := Status{
+		Status: s.controller.Status(),
+	}
+	if s.serialStatus != nil {
+		serialStatus := s.serialStatus.Status()
+		if serialStatus.Device != "" || serialStatus.ReadyBanner != "" || serialStatus.SafeMode != nil {
+			status.Serial = &serialStatus
+		}
+	}
+	if s.bluetoothTransportState != nil {
+		status.BluetoothTransportState = s.bluetoothTransportState.TransportState()
+	}
+	return status
 }
 
 func (s *Server) writeResponse(w io.Writer, resp Response) {
@@ -223,17 +276,20 @@ func wrapDialError(socketPath string, err error) error {
 	}
 }
 
-func FormatStatusHuman(status controller.Status) string {
+func FormatStatusHuman(status Status) string {
 	return formatStatusHuman(status, time.Now())
 }
 
-func formatStatusHuman(status controller.Status, now time.Time) string {
+func formatStatusHuman(status Status, now time.Time) string {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "AirPlay:\t%s\n", formatAirPlay(status.AirPlayPlaying))
-	fmt.Fprintf(tw, "Bluetooth:\t%s\n", formatBluetooth(status.BluetoothConnected, status.BluetoothPlaying))
-	fmt.Fprintf(tw, "Power-off:\t%s\n", formatPowerOff(status.PowerOffPending))
+	fmt.Fprintf(tw, "Bluetooth:\t%s\n", formatBluetooth(status.BluetoothConnected, status.BluetoothPlaying, status.BluetoothTransportState))
+	fmt.Fprintf(tw, "Power-off:\t%s\n", formatPowerOff(status.PowerOffPending, status.PowerOffRemainingSeconds, status.PowerOffAt, now))
 	fmt.Fprintf(tw, "Last command:\t%s\n", formatLastCommand(status.LastCommand, now))
+	if status.Serial != nil && status.Serial.Device != "" {
+		fmt.Fprintf(tw, "Serial:\t%s\n", formatSerial(status.Serial))
+	}
 	_ = tw.Flush()
 	return b.String()
 }
@@ -245,12 +301,26 @@ func formatAirPlay(playing bool) string {
 	return "idle"
 }
 
-func formatBluetooth(connected bool, playing bool) string {
+func formatBluetooth(connected bool, playing bool, transportState string) string {
+	transportPlaying := transportState == "active" || transportState == "pending"
 	switch {
+	case connected && transportState != "":
+		if playing == transportPlaying {
+			return fmt.Sprintf("connected (%s)", transportState)
+		}
+		if playing {
+			return fmt.Sprintf("connected, playing (transport: %s)", transportState)
+		}
+		return fmt.Sprintf("connected, idle (transport: %s)", transportState)
 	case connected && playing:
 		return "connected, playing"
 	case connected:
 		return "connected, idle"
+	case playing && transportState != "":
+		if transportPlaying {
+			return fmt.Sprintf("playing (%s)", transportState)
+		}
+		return fmt.Sprintf("playing (transport: %s)", transportState)
 	case playing:
 		return "playing"
 	default:
@@ -258,11 +328,55 @@ func formatBluetooth(connected bool, playing bool) string {
 	}
 }
 
-func formatPowerOff(pending bool) string {
-	if pending {
+func formatPowerOff(pending bool, remainingSeconds *int, powerOffAt *time.Time, now time.Time) string {
+	if !pending {
+		return "not pending"
+	}
+	if remainingSeconds != nil {
+		if *remainingSeconds <= 0 {
+			return "firing now"
+		}
+		return "firing in " + formatCountdown(*remainingSeconds)
+	}
+	if powerOffAt == nil || powerOffAt.IsZero() {
 		return "pending"
 	}
-	return "not pending"
+	d := powerOffAt.Sub(now)
+	if d <= 0 {
+		return "firing now"
+	}
+	secs := int(d.Round(time.Second) / time.Second)
+	if secs <= 0 {
+		return "firing now"
+	}
+	return "firing in " + formatCountdown(secs)
+}
+
+func formatCountdown(totalSeconds int) string {
+	hours := totalSeconds / 3600
+	mins := (totalSeconds % 3600) / 60
+	secs := totalSeconds % 60
+	var parts []string
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", hours))
+	}
+	if mins > 0 {
+		parts = append(parts, fmt.Sprintf("%dm", mins))
+	}
+	if secs > 0 || len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%ds", secs))
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatSerial(serial *serialri.Status) string {
+	if serial.SafeMode != nil {
+		if *serial.SafeMode {
+			return fmt.Sprintf("%s (safe=1)", serial.Device)
+		}
+		return fmt.Sprintf("%s (safe=0)", serial.Device)
+	}
+	return fmt.Sprintf("%s (not connected)", serial.Device)
 }
 
 func formatLastCommand(cmd *controller.LastCommand, now time.Time) string {

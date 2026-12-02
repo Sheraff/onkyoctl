@@ -3,6 +3,7 @@ package bluetooth
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,4 +188,137 @@ func TestWatchSignalsReturnsNilOnContextCancel(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("watchSignals did not exit on canceled context")
 	}
+}
+
+func TestWatcherTransportStateLifecycle(t *testing.T) {
+	watcher := &Watcher{UseTransportState: true}
+	if got := watcher.TransportState(); got != "" {
+		t.Fatalf("initial TransportState() = %q, want empty", got)
+	}
+
+	// Seed with pending transport.
+	events := watcher.managedObjectEvents(managedObjects{
+		dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB"): {
+			DeviceInterface: {"Connected": dbus.MakeVariant(true)},
+		},
+		dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB/fd1"): {
+			MediaTransportInterface: {"State": dbus.MakeVariant("pending")},
+		},
+	})
+	if len(events) != 1 || events[0].Kind != EventPlaybackStarted || events[0].State != "pending" {
+		t.Fatalf("events = %#v, want pending playback start", events)
+	}
+	if got := watcher.TransportState(); got != "pending" {
+		t.Fatalf("TransportState() after seed pending = %q, want pending", got)
+	}
+
+	// Live PropertiesChanged -> active.
+	watcher.handleSignal(nil, &dbus.Signal{
+		Path: "/org/bluez/hci0/dev_AA_BB/fd1",
+		Name: PropertiesChangedSignal,
+		Body: []any{
+			MediaTransportInterface,
+			map[string]dbus.Variant{"State": dbus.MakeVariant("active")},
+		},
+	})
+	if got := watcher.TransportState(); got != "active" {
+		t.Fatalf("TransportState() after active = %q, want active", got)
+	}
+
+	// Live PropertiesChanged -> idle.
+	watcher.handleSignal(nil, &dbus.Signal{
+		Path: "/org/bluez/hci0/dev_AA_BB/fd1",
+		Name: PropertiesChangedSignal,
+		Body: []any{
+			MediaTransportInterface,
+			map[string]dbus.Variant{"State": dbus.MakeVariant("idle")},
+		},
+	})
+	if got := watcher.TransportState(); got != "idle" {
+		t.Fatalf("TransportState() after idle = %q, want idle", got)
+	}
+
+	// Live PropertiesChanged -> device disconnected clears transport state.
+	watcher.handleSignal(nil, &dbus.Signal{
+		Path: "/org/bluez/hci0/dev_AA_BB",
+		Name: PropertiesChangedSignal,
+		Body: []any{
+			DeviceInterface,
+			map[string]dbus.Variant{"Connected": dbus.MakeVariant(false)},
+		},
+	})
+	if got := watcher.TransportState(); got != "" {
+		t.Fatalf("TransportState() after disconnect = %q, want empty", got)
+	}
+}
+
+func TestWatcherTransportStateSeedsIdleForConnectedDevice(t *testing.T) {
+	watcher := &Watcher{UseTransportState: true}
+	events := watcher.managedObjectEvents(managedObjects{
+		dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB"): {
+			DeviceInterface: {"Connected": dbus.MakeVariant(true)},
+		},
+		dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB/fd1"): {
+			MediaTransportInterface: {"State": dbus.MakeVariant("idle")},
+		},
+	})
+	if len(events) != 1 || events[0].Kind != EventDeviceConnected {
+		t.Fatalf("events = %#v, want EventDeviceConnected", events)
+	}
+	if got := watcher.TransportState(); got != "idle" {
+		t.Fatalf("TransportState() = %q, want idle", got)
+	}
+}
+
+func TestWatcherTransportStateDisabledReturnsEmpty(t *testing.T) {
+	watcher := &Watcher{UseTransportState: false}
+
+	watcher.managedObjectEvents(managedObjects{
+		dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB/fd1"): {
+			MediaTransportInterface: {"State": dbus.MakeVariant("active")},
+		},
+	})
+	if got := watcher.TransportState(); got != "" {
+		t.Fatalf("TransportState() after seed with UseTransportState=false = %q, want empty", got)
+	}
+
+	watcher.handleSignal(nil, &dbus.Signal{
+		Path: "/org/bluez/hci0/dev_AA_BB/fd1",
+		Name: PropertiesChangedSignal,
+		Body: []any{
+			MediaTransportInterface,
+			map[string]dbus.Variant{"State": dbus.MakeVariant("active")},
+		},
+	})
+	if got := watcher.TransportState(); got != "" {
+		t.Fatalf("TransportState() after signal with UseTransportState=false = %q, want empty", got)
+	}
+}
+
+func TestWatcherTransportStateConcurrentAccess(t *testing.T) {
+	watcher := &Watcher{UseTransportState: true}
+	states := []string{"pending", "active", "idle"}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			watcher.handleSignal(nil, &dbus.Signal{
+				Path: "/org/bluez/hci0/dev_AA_BB/fd1",
+				Name: PropertiesChangedSignal,
+				Body: []any{
+					MediaTransportInterface,
+					map[string]dbus.Variant{"State": dbus.MakeVariant(states[i%len(states)])},
+				},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = watcher.TransportState()
+		}
+	}()
+	wg.Wait()
 }
