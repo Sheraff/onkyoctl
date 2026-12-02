@@ -2,6 +2,7 @@ package bluetooth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -72,11 +73,24 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}
 
 	logger.Printf("bluetooth: watching BlueZ property changes")
+	return w.watchSignals(ctx, logger, signals)
+}
+
+func (w *Watcher) watchSignals(ctx context.Context, logger *log.Logger, signals <-chan *dbus.Signal) error {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case signal := <-signals:
+		case signal, ok := <-signals:
+			if !ok {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return errors.New("system D-Bus signal channel closed")
+			}
 			if signal == nil {
 				continue
 			}
