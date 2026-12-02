@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"onkyoctl/service/internal/controller"
@@ -186,7 +188,7 @@ func Send(ctx context.Context, socketPath string, req Request) (Response, error)
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return Response{}, err
+		return Response{}, wrapDialError(socketPath, err)
 	}
 	defer conn.Close()
 
@@ -210,13 +212,120 @@ func Send(ctx context.Context, socketPath string, req Request) (Response, error)
 	return resp, nil
 }
 
+func wrapDialError(socketPath string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("cannot reach onkyoctl daemon at %s (is onkyo-controller.service running?): %w", socketPath, err)
+	case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return fmt.Errorf("cannot access onkyoctl daemon socket at %s (check permissions): %w", socketPath, err)
+	default:
+		return fmt.Errorf("cannot reach onkyoctl daemon at %s: %w", socketPath, err)
+	}
+}
+
 func FormatStatusHuman(status controller.Status) string {
+	return formatStatusHuman(status, time.Now())
+}
+
+func formatStatusHuman(status controller.Status, now time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "AirPlay playing: %s\n", yesNo(status.AirPlayPlaying))
-	fmt.Fprintf(&b, "Bluetooth connected: %s\n", yesNo(status.BluetoothConnected))
-	fmt.Fprintf(&b, "Bluetooth playing: %s\n", yesNo(status.BluetoothPlaying))
-	fmt.Fprintf(&b, "Power-off timer pending: %s\n", yesNo(status.PowerOffPending))
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(tw, "AirPlay:\t%s\n", formatAirPlay(status.AirPlayPlaying))
+	fmt.Fprintf(tw, "Bluetooth:\t%s\n", formatBluetooth(status.BluetoothConnected, status.BluetoothPlaying))
+	fmt.Fprintf(tw, "Power-off:\t%s\n", formatPowerOff(status.PowerOffPending))
+	fmt.Fprintf(tw, "Last command:\t%s\n", formatLastCommand(status.LastCommand, now))
+	_ = tw.Flush()
 	return b.String()
+}
+
+func formatAirPlay(playing bool) string {
+	if playing {
+		return "playing"
+	}
+	return "idle"
+}
+
+func formatBluetooth(connected bool, playing bool) string {
+	switch {
+	case connected && playing:
+		return "connected, playing"
+	case connected:
+		return "connected, idle"
+	case playing:
+		return "playing"
+	default:
+		return "disconnected"
+	}
+}
+
+func formatPowerOff(pending bool) string {
+	if pending {
+		return "pending"
+	}
+	return "not pending"
+}
+
+func formatLastCommand(cmd *controller.LastCommand, now time.Time) string {
+	if cmd == nil {
+		return "none"
+	}
+	var parts []string
+	if cmd.Steps > 0 {
+		if cmd.Steps == 1 {
+			parts = append(parts, "1 step")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d steps", cmd.Steps))
+		}
+	}
+	if cmd.OK {
+		parts = append(parts, "ok")
+	} else {
+		parts = append(parts, "failed")
+	}
+	if age := formatRelativeAge(cmd.At, now); age != "" {
+		parts = append(parts, age)
+	}
+	detail := strings.Join(parts, ", ")
+	if !cmd.OK && cmd.Error != "" {
+		detail += ": " + cmd.Error
+	}
+	return fmt.Sprintf("%s (%s)", cmd.Action, detail)
+}
+
+func formatRelativeAge(at time.Time, now time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	d := now.Sub(at)
+	if d < 0 {
+		if -d < time.Second {
+			return "just now"
+		}
+		return at.UTC().Format(time.RFC3339)
+	}
+	switch {
+	case d < time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d/time.Second))
+	case d < time.Hour:
+		mins := int(d / time.Minute)
+		secs := int((d % time.Minute) / time.Second)
+		if secs == 0 {
+			return fmt.Sprintf("%dm ago", mins)
+		}
+		return fmt.Sprintf("%dm%ds ago", mins, secs)
+	case d < 24*time.Hour:
+		hours := int(d / time.Hour)
+		mins := int((d % time.Hour) / time.Minute)
+		if mins == 0 {
+			return fmt.Sprintf("%dh ago", hours)
+		}
+		return fmt.Sprintf("%dh%dm ago", hours, mins)
+	default:
+		days := int(d / (24 * time.Hour))
+		return fmt.Sprintf("%dd ago", days)
+	}
 }
 
 func fromError(err error) Response {
@@ -224,13 +333,6 @@ func fromError(err error) Response {
 		return Response{OK: false, Error: err.Error()}
 	}
 	return Response{OK: true}
-}
-
-func yesNo(v bool) string {
-	if v {
-		return "yes"
-	}
-	return "no"
 }
 
 func prepareSocketPath(path string) error {

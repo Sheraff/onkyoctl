@@ -3,10 +3,12 @@ package socketapi
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -93,7 +95,7 @@ func TestServeSetsSocketMode(t *testing.T) {
 	defer ctl.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	socketPath := filepath.Join(t.TempDir(), "onkyoctl.sock")
+	socketPath := tempSocketPath(t)
 	server := NewServer(socketPath, ctl, nil)
 	errCh := make(chan error, 1)
 	go func() {
@@ -137,17 +139,227 @@ func TestServeSetsSocketMode(t *testing.T) {
 }
 
 func TestFormatStatusHuman(t *testing.T) {
-	text := FormatStatusHuman(controller.Status{AirPlayPlaying: true, BluetoothConnected: true})
-	for _, want := range []string{
-		"AirPlay playing: yes",
-		"Bluetooth connected: yes",
-		"Bluetooth playing: no",
-		"Power-off timer pending: no",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("status text %q does not contain %q", text, want)
+	now := time.Date(2026, 12, 2, 16, 12, 0, 0, time.UTC)
+
+	t.Run("no last command", func(t *testing.T) {
+		got := formatStatusHuman(controller.Status{
+			AirPlayPlaying:     true,
+			BluetoothConnected: true,
+		}, now)
+		want := strings.Join([]string{
+			"AirPlay:       playing",
+			"Bluetooth:     connected, idle",
+			"Power-off:     not pending",
+			"Last command:  none",
+		}, "\n") + "\n"
+		if got != want {
+			t.Fatalf("formatStatusHuman =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("successful wake command", func(t *testing.T) {
+		got := formatStatusHuman(controller.Status{
+			BluetoothConnected: true,
+			BluetoothPlaying:   true,
+			LastCommand: &controller.LastCommand{
+				Action: "wake",
+				Codes:  []string{"0x0D9", "0x020"},
+				At:     now.Add(-12 * time.Second),
+				OK:     true,
+			},
+		}, now)
+		want := strings.Join([]string{
+			"AirPlay:       idle",
+			"Bluetooth:     connected, playing",
+			"Power-off:     not pending",
+			"Last command:  wake (ok, 12s ago)",
+		}, "\n") + "\n"
+		if got != want {
+			t.Fatalf("formatStatusHuman =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("successful volume command with steps", func(t *testing.T) {
+		got := formatStatusHuman(controller.Status{
+			PowerOffPending: true,
+			LastCommand: &controller.LastCommand{
+				Action: "volume up",
+				Codes:  []string{"0x002"},
+				Steps:  3,
+				At:     now.Add(-2*time.Minute - 5*time.Second),
+				OK:     true,
+			},
+		}, now)
+		want := strings.Join([]string{
+			"AirPlay:       idle",
+			"Bluetooth:     disconnected",
+			"Power-off:     pending",
+			"Last command:  volume up (3 steps, ok, 2m5s ago)",
+		}, "\n") + "\n"
+		if got != want {
+			t.Fatalf("formatStatusHuman =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("failed command with error", func(t *testing.T) {
+		got := formatStatusHuman(controller.Status{
+			LastCommand: &controller.LastCommand{
+				Action: "volume down",
+				Codes:  []string{"0x003"},
+				Steps:  1,
+				At:     now,
+				OK:     false,
+				Error:  "serial timeout",
+			},
+		}, now)
+		want := strings.Join([]string{
+			"AirPlay:       idle",
+			"Bluetooth:     disconnected",
+			"Power-off:     not pending",
+			"Last command:  volume down (1 step, failed, just now: serial timeout)",
+		}, "\n") + "\n"
+		if got != want {
+			t.Fatalf("formatStatusHuman =\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("public FormatStatusHuman wrapper", func(t *testing.T) {
+		got := FormatStatusHuman(controller.Status{AirPlayPlaying: true})
+		if !strings.Contains(got, "AirPlay:       playing\n") {
+			t.Fatalf("FormatStatusHuman = %q, missing aligned AirPlay line", got)
+		}
+		if !strings.Contains(got, "Last command:  none\n") {
+			t.Fatalf("FormatStatusHuman = %q, missing Last command line", got)
+		}
+	})
+}
+
+func TestSendFriendlyDialErrors(t *testing.T) {
+	t.Run("missing socket", func(t *testing.T) {
+		socketPath := tempSocketPath(t)
+		_, err := Send(context.Background(), socketPath, Request{Command: "status"})
+		if err == nil {
+			t.Fatalf("Send succeeded on missing socket, want error")
+		}
+		if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("error %v does not wrap ENOENT/ErrNotExist", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, socketPath) || !strings.Contains(msg, "is onkyo-controller.service running?") {
+			t.Fatalf("error %q missing socket path or service hint", msg)
+		}
+	})
+
+	t.Run("connection refused on stale socket", func(t *testing.T) {
+		socketPath := tempSocketPath(t)
+		ln, err := net.Listen("unix", socketPath)
+		if err != nil {
+			t.Fatalf("listen unix: %v", err)
+		}
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close unix listener: %v", err)
+		}
+
+		_, err = Send(context.Background(), socketPath, Request{Command: "status"})
+		if err == nil {
+			t.Fatalf("Send succeeded on stale socket, want error")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("error %v does not wrap ECONNREFUSED", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, socketPath) || !strings.Contains(msg, "is onkyo-controller.service running?") {
+			t.Fatalf("error %q missing socket path or service hint", msg)
+		}
+	})
+
+	t.Run("permission denied and generic dial errors", func(t *testing.T) {
+		permErr := wrapDialError("/run/onkyoctl/onkyoctl.sock", syscall.EACCES)
+		if !errors.Is(permErr, syscall.EACCES) || !errors.Is(permErr, os.ErrPermission) {
+			t.Fatalf("permErr %v does not wrap EACCES/ErrPermission", permErr)
+		}
+		if !strings.Contains(permErr.Error(), "check permissions") {
+			t.Fatalf("permErr %q missing permissions hint", permErr.Error())
+		}
+
+		other := errors.New("network down")
+		otherErr := wrapDialError("/run/onkyoctl/onkyoctl.sock", other)
+		if !errors.Is(otherErr, other) {
+			t.Fatalf("otherErr %v does not wrap original error", otherErr)
+		}
+		if !strings.Contains(otherErr.Error(), "cannot reach onkyoctl daemon at /run/onkyoctl/onkyoctl.sock") {
+			t.Fatalf("otherErr %q missing daemon prefix", otherErr.Error())
+		}
+		if strings.Contains(otherErr.Error(), "is onkyo-controller.service running?") {
+			t.Fatalf("otherErr %q unexpectedly included service hint", otherErr.Error())
+		}
+	})
+}
+
+func TestSendDoesNotWrapDaemonResponseError(t *testing.T) {
+	ctl := controller.New(controller.Options{
+		PowerOffDelay:  time.Minute,
+		VolumeUpCode:   "0x002",
+		MaxVolumeSteps: 5,
+	})
+	defer ctl.Close()
+
+	socketPath := startTestServer(t, ctl)
+	_, err := Send(context.Background(), socketPath, Request{Command: "volume", Direction: "up", Steps: 10})
+	if err == nil {
+		t.Fatalf("Send succeeded for steps > max_volume_steps, want error")
+	}
+	want := "volume steps 10 exceeds max_volume_steps 5"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want exact daemon error %q", err.Error(), want)
+	}
+}
+
+func tempSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ok-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "s.sock")
+}
+
+func startTestServer(t *testing.T, ctl *controller.Controller) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	socketPath := tempSocketPath(t)
+	server := NewServer(socketPath, ctl, nil)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("Serve returned error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("Serve did not stop")
+		}
+	})
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(socketPath); err == nil {
+			return socketPath
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("Serve stopped early: %v", err)
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
+	t.Fatalf("socket %s was not created in time", socketPath)
+	return ""
 }
 
 type sentSequence struct {
