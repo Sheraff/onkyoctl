@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,36 +28,68 @@ func main() {
 }
 
 func run(args []string, stdout io.Writer, stderr io.Writer) int {
-	args, configPath, configExplicit, err := extractConfigFlag(args)
+	args, flags, err := parseFlags(args)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		printUsage(stderr)
 		return 2
 	}
+	if flags.help {
+		printUsage(stdout)
+		return 0
+	}
 	if len(args) == 0 {
+		if flags.jsonOutput {
+			fmt.Fprintln(stderr, "--json is only supported with status")
+		}
 		printUsage(stderr)
 		return 2
 	}
 
 	switch args[0] {
+	case "help":
+		if flags.jsonOutput {
+			fmt.Fprintln(stderr, "--json is only supported with status")
+			return 2
+		}
+		if len(args) == 1 || (len(args) == 2 && isKnownCommand(args[1])) {
+			printUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "help does not accept %q\n", args[1])
+		printUsage(stderr)
+		return 2
 	case "serve":
+		if flags.jsonOutput {
+			fmt.Fprintln(stderr, "--json is only supported with status")
+			return 2
+		}
 		if len(args) != 1 {
 			fmt.Fprintln(stderr, "serve does not accept positional arguments")
 			printUsage(stderr)
 			return 2
 		}
-		if err := serve(configPath); err != nil {
+		if err := serve(flags.configPath); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		return 0
 	case "airplay", "bluetooth", "wake", "off", "status", "volume":
-		cfg, err := loadClientConfig(configPath, configExplicit)
+		if flags.jsonOutput && args[0] != "status" {
+			fmt.Fprintf(stderr, "--json is only supported with status, not %s\n", args[0])
+			return 2
+		}
+		req, wantsStatus, err := requestFromArgs(args)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+		cfg, err := loadClientConfig(flags.configPath, flags.configExplicit)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if err := sendClientRequest(args, cfg.SocketPath, stdout); err != nil {
+		if err := sendClientRequest(req, wantsStatus, flags.jsonOutput, cfg.SocketPath, stdout); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -119,11 +152,7 @@ func serve(configPath string) error {
 	return nil
 }
 
-func sendClientRequest(args []string, socketPath string, stdout io.Writer) error {
-	req, wantsStatus, err := requestFromArgs(args)
-	if err != nil {
-		return err
-	}
+func sendClientRequest(req socketapi.Request, wantsStatus bool, jsonOutput bool, socketPath string, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -134,6 +163,11 @@ func sendClientRequest(args []string, socketPath string, stdout io.Writer) error
 	if wantsStatus {
 		if resp.Status == nil {
 			return errors.New("daemon returned no status")
+		}
+		if jsonOutput {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(resp.Status)
 		}
 		fmt.Fprint(stdout, socketapi.FormatStatusHuman(*resp.Status))
 	}
@@ -231,47 +265,81 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-func extractConfigFlag(args []string) ([]string, string, bool, error) {
-	configPath := config.DefaultConfigPath
+type cliFlags struct {
+	configPath     string
+	configExplicit bool
+	jsonOutput     bool
+	help           bool
+}
+
+func parseFlags(args []string) ([]string, cliFlags, error) {
+	flags := cliFlags{
+		configPath: config.DefaultConfigPath,
+	}
 	clean := make([]string, 0, len(args))
-	configExplicit := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--config" {
+		switch {
+		case arg == "-h" || arg == "--help":
+			return nil, cliFlags{help: true}, nil
+		case arg == "--json":
+			flags.jsonOutput = true
+		case arg == "--config":
 			if i+1 >= len(args) {
-				return nil, "", false, errors.New("--config requires a path")
+				return nil, cliFlags{}, errors.New("--config requires a path")
 			}
-			configPath = args[i+1]
-			configExplicit = true
+			flags.configPath = args[i+1]
+			flags.configExplicit = true
 			i++
-			continue
-		}
-		if strings.HasPrefix(arg, "--config=") {
-			configPath = strings.TrimPrefix(arg, "--config=")
-			if configPath == "" {
-				return nil, "", false, errors.New("--config requires a path")
+		case strings.HasPrefix(arg, "--config="):
+			flags.configPath = strings.TrimPrefix(arg, "--config=")
+			if flags.configPath == "" {
+				return nil, cliFlags{}, errors.New("--config requires a path")
 			}
-			configExplicit = true
-			continue
+			flags.configExplicit = true
+		default:
+			clean = append(clean, arg)
 		}
-		clean = append(clean, arg)
 	}
-	if configExplicit && !filepath.IsAbs(configPath) {
-		abs, err := filepath.Abs(configPath)
+	if flags.configExplicit && !filepath.IsAbs(flags.configPath) {
+		abs, err := filepath.Abs(flags.configPath)
 		if err != nil {
-			return nil, "", false, err
+			return nil, cliFlags{}, err
 		}
-		configPath = abs
+		flags.configPath = abs
 	}
-	return clean, configPath, configExplicit, nil
+	return clean, flags, nil
+}
+
+func isKnownCommand(name string) bool {
+	switch name {
+	case "status", "wake", "off", "volume", "serve", "airplay", "bluetooth", "help":
+		return true
+	default:
+		return false
+	}
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage:")
-	fmt.Fprintln(w, "  onkyoctl serve --config /etc/onkyoctl/config.toml")
-	fmt.Fprintln(w, "  onkyoctl airplay playback-start|inactive [--config PATH]")
-	fmt.Fprintln(w, "  onkyoctl bluetooth playback-start|inactive [--config PATH]")
-	fmt.Fprintln(w, "  onkyoctl wake|off|status [--config PATH]")
-	fmt.Fprintln(w, "  onkyoctl volume up|down [steps] [--config PATH]")
-	fmt.Fprintln(w, "  onkyoctl volume +N|-N [--config PATH]")
+	defaultSocket := config.Default().SocketPath
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  onkyoctl <command> [options]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Controls:")
+	fmt.Fprintln(w, "  status [--json]                    Show playback, timer, and last command status")
+	fmt.Fprintln(w, "  wake                               Send configured wake RI sequence")
+	fmt.Fprintln(w, "  off                                Send configured power-off RI sequence")
+	fmt.Fprintln(w, "  volume up|down [steps]             Step volume up or down (default: 1)")
+	fmt.Fprintln(w, "  volume +N|-N                       Step volume by a signed delta")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Daemon & hooks:")
+	fmt.Fprintln(w, "  serve [--config PATH]              Run the onkyoctl daemon")
+	fmt.Fprintln(w, "  airplay playback-start|inactive    Notify daemon of AirPlay playback state")
+	fmt.Fprintln(w, "  bluetooth playback-start|inactive  Notify daemon of Bluetooth playback state")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Options:")
+	fmt.Fprintln(w, "  --config PATH                      Config file (works across commands;")
+	fmt.Fprintf(w, "                                     default: %s)\n", config.DefaultConfigPath)
+	fmt.Fprintf(w, "                                     Falls back to %s\n", defaultSocket)
+	fmt.Fprintln(w, "  -h, --help, help                   Show this help message")
 }

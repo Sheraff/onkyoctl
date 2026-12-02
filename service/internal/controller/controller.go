@@ -39,17 +39,28 @@ type Options struct {
 	WakeOnPlaybackStart    bool
 
 	AfterFunc func(time.Duration, func()) Timer
+	Now       func() time.Time
 }
 
 type Timer interface {
 	Stop() bool
 }
 
+type LastCommand struct {
+	Action string    `json:"action"`
+	Codes  []string  `json:"codes,omitempty"`
+	Steps  int       `json:"steps,omitempty"`
+	At     time.Time `json:"at"`
+	OK     bool      `json:"ok"`
+	Error  string    `json:"error,omitempty"`
+}
+
 type Status struct {
-	AirPlayPlaying     bool `json:"airplay_playing"`
-	BluetoothConnected bool `json:"bluetooth_connected"`
-	BluetoothPlaying   bool `json:"bluetooth_playing"`
-	PowerOffPending    bool `json:"power_off_pending"`
+	AirPlayPlaying     bool         `json:"airplay_playing"`
+	BluetoothConnected bool         `json:"bluetooth_connected"`
+	BluetoothPlaying   bool         `json:"bluetooth_playing"`
+	PowerOffPending    bool         `json:"power_off_pending"`
+	LastCommand        *LastCommand `json:"last_command,omitempty"`
 }
 
 type Controller struct {
@@ -76,6 +87,7 @@ type Controller struct {
 	wakeOnPlaybackStart    bool
 
 	afterFunc func(time.Duration, func()) Timer
+	nowFunc   func() time.Time
 	queue     chan sequenceRequest
 
 	mu                 sync.Mutex
@@ -84,6 +96,7 @@ type Controller struct {
 	bluetoothPlaying   bool
 	powerOffPending    bool
 	powerOffTimer      Timer
+	lastCommand        *LastCommand
 	closed             bool
 }
 
@@ -131,6 +144,10 @@ func New(opts Options) *Controller {
 	if afterFunc == nil {
 		afterFunc = func(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) }
 	}
+	nowFunc := opts.Now
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{
 		ctx:    ctx,
@@ -155,6 +172,7 @@ func New(opts Options) *Controller {
 		wakeOnPlaybackStart:    opts.WakeOnPlaybackStart,
 
 		afterFunc: afterFunc,
+		nowFunc:   nowFunc,
 		queue:     make(chan sequenceRequest, 32),
 	}
 	c.wg.Add(1)
@@ -179,12 +197,18 @@ func (c *Controller) Close() {
 func (c *Controller) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Status{
+	status := Status{
 		AirPlayPlaying:     c.airPlayPlaying,
 		BluetoothConnected: c.bluetoothConnected,
 		BluetoothPlaying:   c.bluetoothPlaying,
 		PowerOffPending:    c.powerOffPending,
 	}
+	if c.lastCommand != nil {
+		cp := *c.lastCommand
+		cp.Codes = append([]string(nil), c.lastCommand.Codes...)
+		status.LastCommand = &cp
+	}
+	return status
 }
 
 func (c *Controller) AirPlayPlaybackStart() error {
@@ -418,18 +442,21 @@ func (c *Controller) worker() {
 				continue
 			}
 			if req.repeatCount > 0 {
-				c.sendRepeated(req)
+				err := c.sendRepeated(req)
+				c.recordLastCommand(req.name, []string{req.repeatCode}, req.repeatCount, err)
 				continue
 			}
 			c.logger.Printf("controller: sending %s sequence", req.name)
-			if err := c.sender.SendSequence(c.ctx, req.gapMS, req.codes); err != nil {
+			err := c.sender.SendSequence(c.ctx, req.gapMS, req.codes)
+			if err != nil {
 				c.logger.Printf("controller: %s sequence failed: %v", req.name, err)
 			}
+			c.recordLastCommand(req.name, req.codes, 0, err)
 		}
 	}
 }
 
-func (c *Controller) sendRepeated(req sequenceRequest) {
+func (c *Controller) sendRepeated(req sequenceRequest) error {
 	chunkSize := serialri.MaxSequenceCodes
 	if req.gapMS == 0 {
 		chunkSize = 1
@@ -447,10 +474,27 @@ func (c *Controller) sendRepeated(req sequenceRequest) {
 		c.logger.Printf("controller: sending %s sequence chunk: steps=%d remaining=%d", req.name, count, remaining-count)
 		if err := c.sender.SendSequence(c.ctx, req.gapMS, codes); err != nil {
 			c.logger.Printf("controller: %s sequence failed: %v", req.name, err)
-			return
+			return err
 		}
 		remaining -= count
 	}
+	return nil
+}
+
+func (c *Controller) recordLastCommand(action string, codes []string, steps int, err error) {
+	cmd := &LastCommand{
+		Action: action,
+		Codes:  append([]string(nil), codes...),
+		Steps:  steps,
+		At:     c.nowFunc(),
+		OK:     err == nil,
+	}
+	if err != nil {
+		cmd.Error = err.Error()
+	}
+	c.mu.Lock()
+	c.lastCommand = cmd
+	c.mu.Unlock()
 }
 
 func (c *Controller) playbackActive() bool {

@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -332,7 +335,241 @@ func TestVolumeRejectsInvalidRequests(t *testing.T) {
 	sender.assertNoSequence(t)
 }
 
+func TestStatusJSONKeepsAllBooleansAndOmitsNilLastCommand(t *testing.T) {
+	ctl := newTestController(newRecordingSender(), &fakeClock{})
+	defer ctl.Close()
+
+	status := ctl.Status()
+	if status.LastCommand != nil {
+		t.Fatalf("LastCommand = %#v, want nil", status.LastCommand)
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	for _, key := range []string{"airplay_playing", "bluetooth_connected", "bluetooth_playing", "power_off_pending"} {
+		val, ok := fields[key]
+		if !ok {
+			t.Fatalf("JSON %s missing key %q", string(data), key)
+		}
+		if b, ok := val.(bool); !ok || b {
+			t.Fatalf("JSON %q = %#v, want false", key, val)
+		}
+	}
+	if _, ok := fields["last_command"]; ok {
+		t.Fatalf("JSON %s unexpectedly included last_command", string(data))
+	}
+}
+
+func TestLastCommandRecordsWakeOffAndCopiesCodes(t *testing.T) {
+	sender := newRecordingSender()
+	clock := &fakeClock{}
+	now := time.Date(2026, 12, 2, 16, 11, 8, 0, time.UTC)
+	ctl := newTestControllerWithNow(sender, clock, func() time.Time { return now })
+	defer ctl.Close()
+
+	if err := ctl.Wake(); err != nil {
+		t.Fatalf("Wake returned error: %v", err)
+	}
+	sender.wait(t)
+	got := waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "wake"
+	})
+	wantWake := &LastCommand{
+		Action: "wake",
+		Codes:  []string{"0x0D9", "0x020"},
+		At:     now,
+		OK:     true,
+	}
+	if !reflect.DeepEqual(got, wantWake) {
+		t.Fatalf("LastCommand = %#v, want %#v", got, wantWake)
+	}
+
+	// Mutating the returned Status must not affect internal state.
+	got.Action = "mutated"
+	got.Codes[0] = "0xFFF"
+	again := ctl.Status().LastCommand
+	if !reflect.DeepEqual(again, wantWake) {
+		t.Fatalf("internal LastCommand mutated: got %#v, want %#v", again, wantWake)
+	}
+
+	now = now.Add(30 * time.Second)
+	if err := ctl.Off(); err != nil {
+		t.Fatalf("Off returned error: %v", err)
+	}
+	sender.wait(t)
+	got = waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "off"
+	})
+	wantOff := &LastCommand{
+		Action: "off",
+		Codes:  []string{"0x0DA"},
+		At:     now,
+		OK:     true,
+	}
+	if !reflect.DeepEqual(got, wantOff) {
+		t.Fatalf("LastCommand = %#v, want %#v", got, wantOff)
+	}
+}
+
+func TestLastCommandRecordsChunkedVolumeOnceOnSuccess(t *testing.T) {
+	sender := newRecordingSender()
+	clock := &fakeClock{}
+	var nowMu sync.Mutex
+	calls := 0
+	base := time.Date(2026, 12, 2, 16, 11, 8, 0, time.UTC)
+	ctl := newTestControllerWithNow(sender, clock, func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		calls++
+		return base.Add(time.Duration(calls) * time.Second)
+	})
+	defer ctl.Close()
+
+	if err := ctl.Volume("down", 20); err != nil {
+		t.Fatalf("Volume returned error: %v", err)
+	}
+	for range []int{8, 8, 4} {
+		sender.wait(t)
+	}
+	got := waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "volume down"
+	})
+	want := &LastCommand{
+		Action: "volume down",
+		Codes:  []string{"0x003"},
+		Steps:  20,
+		At:     base.Add(time.Second),
+		OK:     true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LastCommand = %#v, want %#v", got, want)
+	}
+	nowMu.Lock()
+	gotCalls := calls
+	nowMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("Now() called %d times for chunked volume, want 1", gotCalls)
+	}
+}
+
+func TestLastCommandRecordsChunkedVolumeOnceOnMidChunkFailure(t *testing.T) {
+	sender := &failingNthSender{
+		failOnCall: 2,
+		err:        errors.New("serial timeout"),
+		ch:         make(chan sentSequence, 16),
+	}
+	clock := &fakeClock{}
+	var nowMu sync.Mutex
+	calls := 0
+	base := time.Date(2026, 12, 2, 16, 11, 8, 0, time.UTC)
+	ctl := newTestControllerWithNow(sender, clock, func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		calls++
+		return base.Add(time.Duration(calls) * time.Second)
+	})
+	defer ctl.Close()
+
+	if err := ctl.Volume("down", 20); err != nil {
+		t.Fatalf("Volume returned error: %v", err)
+	}
+	// Chunk 1 succeeds, chunk 2 fails, chunk 3 is never attempted.
+	sender.wait(t)
+	sender.wait(t)
+	got := waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "volume down"
+	})
+	want := &LastCommand{
+		Action: "volume down",
+		Codes:  []string{"0x003"},
+		Steps:  20,
+		At:     base.Add(time.Second),
+		OK:     false,
+		Error:  "serial timeout",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LastCommand = %#v, want %#v", got, want)
+	}
+	sender.assertNoSequence(t)
+	nowMu.Lock()
+	gotCalls := calls
+	nowMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("Now() called %d times on failed chunked volume, want 1", gotCalls)
+	}
+}
+
+func TestSkippedAutoOffDoesNotOverwriteLastCommand(t *testing.T) {
+	sender := newBlockingFirstSender()
+	clock := &fakeClock{}
+	currentTime := time.Date(2026, 12, 2, 16, 11, 8, 0, time.UTC)
+	ctl := New(Options{
+		Sender: sender,
+
+		WakeCodes: testWakeCodes,
+		WakeGapMS: testWakeGapMS,
+
+		PowerOffCodes: []string{"0x0DA"},
+		PowerOffGapMS: 0,
+		PowerOffDelay: time.Minute,
+
+		VolumeUpCode:    "0x002",
+		VolumeDownCode:  "0x003",
+		VolumeStepGapMS: 50,
+		MaxVolumeSteps:  40,
+
+		WakeOnBluetoothConnect: false,
+		WakeOnPlaybackStart:    false,
+
+		AfterFunc: clock.AfterFunc,
+		Now:       func() time.Time { return currentTime },
+	})
+	defer ctl.Close()
+
+	// Block the worker on an initial command so we can queue an auto-off and
+	// resume playback before the worker reaches the queued auto-off.
+	if err := ctl.Volume("up", 2); err != nil {
+		t.Fatalf("Volume returned error: %v", err)
+	}
+	sender.waitFirstStarted(t)
+
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive returned error: %v", err)
+	}
+	clock.last(t).Fire()
+	if err := ctl.AirPlayPlaybackStart(); err != nil {
+		t.Fatalf("AirPlayPlaybackStart returned error: %v", err)
+	}
+
+	sender.releaseFirst()
+	sender.wait(t)
+	sender.assertNoSequence(t)
+
+	got := waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil
+	})
+	want := &LastCommand{
+		Action: "volume up",
+		Codes:  []string{"0x002"},
+		Steps:  2,
+		At:     currentTime,
+		OK:     true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LastCommand = %#v, want %#v (skipped auto-off should not overwrite)", got, want)
+	}
+}
+
 func newTestController(sender SequenceSender, clock *fakeClock) *Controller {
+	return newTestControllerWithNow(sender, clock, nil)
+}
+
+func newTestControllerWithNow(sender SequenceSender, clock *fakeClock, now func() time.Time) *Controller {
 	return New(Options{
 		Sender: sender,
 
@@ -352,7 +589,67 @@ func newTestController(sender SequenceSender, clock *fakeClock) *Controller {
 		WakeOnPlaybackStart:    true,
 
 		AfterFunc: clock.AfterFunc,
+		Now:       now,
 	})
+}
+
+func waitLastCommand(t *testing.T, ctl *Controller, match func(*LastCommand) bool) *LastCommand {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if cmd := ctl.Status().LastCommand; match(cmd) {
+			return cmd
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for LastCommand; got %#v", ctl.Status().LastCommand)
+	return nil
+}
+
+type failingNthSender struct {
+	mu         sync.Mutex
+	calls      int
+	failOnCall int
+	err        error
+	ch         chan sentSequence
+}
+
+func (s *failingNthSender) SendSequence(ctx context.Context, gapMS int, codes []string) error {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+
+	seq := sentSequence{gapMS: gapMS, codes: append([]string(nil), codes...)}
+	select {
+	case s.ch <- seq:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if call == s.failOnCall {
+		return s.err
+	}
+	return nil
+}
+
+func (s *failingNthSender) wait(t *testing.T) sentSequence {
+	t.Helper()
+	select {
+	case seq := <-s.ch:
+		return seq
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for sequence")
+		return sentSequence{}
+	}
+}
+
+func (s *failingNthSender) assertNoSequence(t *testing.T) {
+	t.Helper()
+	select {
+	case seq := <-s.ch:
+		t.Fatalf("unexpected sequence: %#v", seq)
+	case <-time.After(20 * time.Millisecond):
+	}
 }
 
 type sentSequence struct {
