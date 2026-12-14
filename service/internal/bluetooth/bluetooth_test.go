@@ -2,6 +2,7 @@ package bluetooth
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -321,4 +322,32 @@ func TestWatcherTransportStateConcurrentAccess(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+type startupHandler struct {
+	recordingHandler
+	found []bool
+}
+
+func (h *startupHandler) BluetoothFoundAtStartup(playing bool) error {
+	h.found = append(h.found, playing)
+	return nil
+}
+
+func TestDispatchInitialSeparatesStartupStateWhenSupported(t *testing.T) {
+	plain := &recordingHandler{}
+	if err := (&Watcher{Handler: plain}).dispatchInitial(Event{Kind: EventDeviceConnected}); err != nil || plain.connected != 1 {
+		t.Fatalf("plain handler: err %v, connected %d, want the usual callback", err, plain.connected)
+	}
+
+	h := &startupHandler{}
+	w := &Watcher{Handler: h}
+	for _, e := range []Event{{Kind: EventDeviceConnected}, {Kind: EventPlaybackStarted, State: "active"}} {
+		if err := w.dispatchInitial(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.connected != 0 || !reflect.DeepEqual(h.found, []bool{false, true}) {
+		t.Fatalf("startup handler: connected %d, found %v, want only startup calls [false true]", h.connected, h.found)
+	}
 }

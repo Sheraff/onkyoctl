@@ -19,9 +19,27 @@ type SequenceSender interface {
 	SendSequence(ctx context.Context, gapMS int, codes []string) error
 }
 
+// Event is a state transition or a completed command reported to an Observer.
+type Event struct {
+	Kind    string // "airplay", "bluetooth", "connection" or "command"
+	Outcome string // started/stopped, connected/disconnected or succeeded/failed
+	At      time.Time
+}
+
+// Observer receives the status after every change, in order, with the
+// transitions since the previous call (often none, such as a timer update).
+// It is called with the controller lock held, so it must not block or call
+// back into the controller.
+type Observer interface {
+	Observe(Status, []Event)
+}
+
 type Options struct {
 	Sender SequenceSender
 	Logger *log.Logger
+
+	// Observer, when set, is told the initial status and every change.
+	Observer Observer
 
 	WakeCodes []string
 	WakeGapMS int
@@ -70,8 +88,9 @@ type Controller struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	sender SequenceSender
-	logger *log.Logger
+	sender   SequenceSender
+	logger   *log.Logger
+	observer Observer
 
 	wakeCodes []string
 	wakeGapMS int
@@ -102,6 +121,7 @@ type Controller struct {
 	powerOffGen        uint64
 	lastCommand        *LastCommand
 	closed             bool
+	observed           Status // last status given to the observer
 }
 
 type sequenceRequest struct {
@@ -157,8 +177,9 @@ func New(opts Options) *Controller {
 		ctx:    ctx,
 		cancel: cancel,
 
-		sender: sender,
-		logger: logger,
+		sender:   sender,
+		logger:   logger,
+		observer: opts.Observer,
 
 		wakeCodes: append([]string(nil), opts.WakeCodes...),
 		wakeGapMS: opts.WakeGapMS,
@@ -179,6 +200,9 @@ func New(opts Options) *Controller {
 		nowFunc:   nowFunc,
 		queue:     make(chan sequenceRequest, 32),
 	}
+	c.mu.Lock()
+	c.notifyLocked()
+	c.mu.Unlock()
 	c.wg.Add(1)
 	go c.worker()
 	return c
@@ -201,6 +225,10 @@ func (c *Controller) Close() {
 func (c *Controller) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.statusLocked()
+}
+
+func (c *Controller) statusLocked() Status {
 	status := Status{
 		AirPlayPlaying:     c.airPlayPlaying,
 		BluetoothConnected: c.bluetoothConnected,
@@ -234,6 +262,7 @@ func (c *Controller) AirPlayPlaybackStart() error {
 	c.airPlayPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: AirPlay playback started")
+	c.notifyLocked()
 	if c.wakeOnPlaybackStart {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -249,10 +278,26 @@ func (c *Controller) AirPlayInactive() error {
 	c.airPlayPlaying = false
 	c.logger.Printf("controller: AirPlay inactive")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked()
 	return nil
 }
 
 func (c *Controller) BluetoothConnected() error {
+	return c.connectBluetooth(false)
+}
+
+// BluetoothFoundAtStartup applies a device that was already connected,
+// and possibly playing, when the Bluetooth watcher started. It acts like
+// BluetoothConnected or BluetoothPlaybackStart, including the wake, but
+// reports no transition: the change happened before the daemon knew.
+func (c *Controller) BluetoothFoundAtStartup(playing bool) error {
+	if playing {
+		return c.startBluetoothPlayback(true)
+	}
+	return c.connectBluetooth(true)
+}
+
+func (c *Controller) connectBluetooth(atStartup bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -262,6 +307,10 @@ func (c *Controller) BluetoothConnected() error {
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth connected")
 	c.startPowerOffTimerIfInactiveLocked()
+	if atStartup { // already seen: no transition to report
+		c.observed.BluetoothConnected, c.observed.BluetoothPlaying = c.bluetoothConnected, c.bluetoothPlaying
+	}
+	c.notifyLocked()
 	if c.wakeOnBluetoothConnect {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -278,10 +327,15 @@ func (c *Controller) BluetoothDisconnected() error {
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth disconnected")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked()
 	return nil
 }
 
 func (c *Controller) BluetoothPlaybackStart() error {
+	return c.startBluetoothPlayback(false)
+}
+
+func (c *Controller) startBluetoothPlayback(atStartup bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -292,6 +346,10 @@ func (c *Controller) BluetoothPlaybackStart() error {
 	c.bluetoothPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth playback started")
+	if atStartup { // already seen: no transition to report
+		c.observed.BluetoothConnected, c.observed.BluetoothPlaying = c.bluetoothConnected, c.bluetoothPlaying
+	}
+	c.notifyLocked()
 	if c.wakeOnPlaybackStart && !wasPlaying {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -307,6 +365,7 @@ func (c *Controller) BluetoothInactive() error {
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth playback inactive")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked()
 	return nil
 }
 
@@ -318,6 +377,7 @@ func (c *Controller) Wake() error {
 	}
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: manual wake requested")
+	c.notifyLocked()
 	return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 }
 
@@ -411,6 +471,7 @@ func (c *Controller) powerOffTimerExpired(gen uint64) {
 	c.powerOffTimer = nil
 	c.powerOffAt = time.Time{}
 	c.powerOffPending = false
+	c.notifyLocked()
 	if c.airPlayPlaying || c.bluetoothPlaying {
 		c.logger.Printf("controller: power-off timer expired but playback is active")
 		return
@@ -510,12 +571,42 @@ func (c *Controller) recordLastCommand(action string, codes []string, steps int,
 		At:     c.nowFunc(),
 		OK:     err == nil,
 	}
+	outcome := "succeeded"
 	if err != nil {
 		cmd.Error = err.Error()
+		outcome = "failed"
 	}
 	c.mu.Lock()
 	c.lastCommand = cmd
+	c.notifyLocked(Event{Kind: "command", Outcome: outcome, At: cmd.At})
 	c.mu.Unlock()
+}
+
+// notifyLocked gives the observer the status, the playback and connection
+// transitions since the status it last saw, then any extra events.
+func (c *Controller) notifyLocked(extra ...Event) {
+	if c.observer == nil {
+		return
+	}
+	status := c.statusLocked()
+	prev := c.observed
+	c.observed = status
+	at := c.nowFunc()
+	var events []Event
+	changed := func(was, is bool, kind, on, off string) {
+		if was == is {
+			return
+		}
+		outcome := off
+		if is {
+			outcome = on
+		}
+		events = append(events, Event{Kind: kind, Outcome: outcome, At: at})
+	}
+	changed(prev.AirPlayPlaying, status.AirPlayPlaying, "airplay", "started", "stopped")
+	changed(prev.BluetoothConnected, status.BluetoothConnected, "connection", "connected", "disconnected")
+	changed(prev.BluetoothPlaying, status.BluetoothPlaying, "bluetooth", "started", "stopped")
+	c.observer.Observe(status, append(events, extra...))
 }
 
 func (c *Controller) playbackActive() bool {

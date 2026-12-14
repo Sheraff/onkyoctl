@@ -114,3 +114,44 @@ serial_open_delay = 7000
 		t.Fatalf("Parse succeeded, want unknown field error")
 	}
 }
+
+func TestMQTTIsOffByDefaultAndRequiresALocalBroker(t *testing.T) {
+	if cfg := Default(); cfg.MQTTBroker != "" || cfg.MQTTUsername != "" || cfg.MQTTPasswordFile != "" {
+		t.Fatalf("default MQTT settings = %q %q %q, want all empty", cfg.MQTTBroker, cfg.MQTTUsername, cfg.MQTTPasswordFile)
+	}
+	valid := []string{
+		`mqtt_broker = "127.0.0.1:1883"`,
+		`mqtt_broker = "192.168.1.20:8883"`,
+		`mqtt_broker = "[::1]:1883"`,
+		"mqtt_broker = \"10.0.0.2:1883\"\nmqtt_username = \"onkyoctl\"",
+		"mqtt_broker = \"10.0.0.2:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"/etc/onkyoctl/mqtt-password\"",
+	}
+	for _, doc := range valid {
+		cfg, err := Parse([]byte(doc + "\n"))
+		if err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+		if err := cfg.ValidateMQTT(); err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+	}
+	invalid := []string{
+		`mqtt_broker = "localhost:1883"`,
+		`mqtt_broker = "8.8.8.8:1883"`,
+		`mqtt_broker = "127.0.0.1"`,
+		`mqtt_broker = "127.0.0.1:0"`,
+		`mqtt_username = "onkyoctl"`,
+		`mqtt_password_file = "/etc/onkyoctl/mqtt-password"`,
+		"mqtt_broker = \"127.0.0.1:1883\"\nmqtt_password_file = \"/etc/onkyoctl/mqtt-password\"",
+		"mqtt_broker = \"127.0.0.1:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"mqtt-password\"",
+	}
+	for _, doc := range invalid {
+		cfg, err := Parse([]byte(doc + "\n"))
+		if err != nil {
+			t.Fatalf("optional MQTT settings blocked controller config: %v", err)
+		}
+		if cfg.ValidateMQTT() == nil {
+			t.Fatalf("expected MQTT validation to fail for %s", doc)
+		}
+	}
+}

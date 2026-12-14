@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"onkyoctl/service/internal/config"
 	"onkyoctl/service/internal/controller"
 	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
@@ -619,5 +621,35 @@ func (s *cliRecordingSender) wait(t *testing.T) []string {
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for sequence")
 		return nil
+	}
+}
+
+func TestNewPublisherIsOffByDefaultAndSurvivesBadSettings(t *testing.T) {
+	var logs bytes.Buffer
+	logger := log.New(&logs, "", 0)
+	if p := newPublisher(config.Default(), logger); p != nil || logs.Len() != 0 {
+		t.Fatalf("default config: publisher %v, logs %q, want none", p, logs.String())
+	}
+
+	cfg := config.Default()
+	cfg.MQTTBroker = "invalid"
+	if newPublisher(cfg, logger) != nil || !strings.Contains(logs.String(), "mqtt publishing disabled") {
+		t.Fatal("invalid broker should disable only publishing")
+	}
+	logs.Reset()
+	cfg.MQTTBroker = "127.0.0.1:1883"
+	cfg.MQTTUsername = "onkyoctl"
+	cfg.MQTTPasswordFile = filepath.Join(t.TempDir(), "missing")
+	if p := newPublisher(cfg, logger); p != nil || !strings.Contains(logs.String(), "mqtt publishing disabled") {
+		t.Fatalf("missing password file: publisher %v, logs %q, want disabled notice", p, logs.String())
+	}
+
+	cfg.MQTTPasswordFile = filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(cfg.MQTTPasswordFile, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	if p := newPublisher(cfg, logger); p == nil || strings.Contains(logs.String(), "s3cret") {
+		t.Fatalf("valid config: publisher %v, logs %q", p, logs.String())
 	}
 }

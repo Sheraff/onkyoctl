@@ -29,6 +29,7 @@ service/
   internal/serialri/
   internal/socketapi/
   internal/bluetooth/
+  internal/mqttpub/
   configs/config.example.toml
   packaging/systemd/onkyo-controller.service
 ```
@@ -93,6 +94,8 @@ Real A-9010 testing showed that `0x02F` turns the amplifier on but does not sele
 wake_codes = ["0x0D9", "0x020"]
 wake_gap_ms = 200
 ```
+
+[MQTT publishing](#mqtt-publishing) is off by default.
 
 The key rule is that configured wake codes must be discrete or idempotent. Do not use `0x004` for automation because it is a power toggle.
 
@@ -298,6 +301,46 @@ JSON is acceptable on the Debian side; keep the Arduino protocol simple ASCII.
 - Subscribes to BlueZ property changes.
 - Emits controller events for Bluetooth connection and playback transitions.
 
+### MQTT Publishing
+
+Publishing is off by default. Set [`mqtt_broker`](configs/config.example.toml)
+to a loopback or private IP and port. Use a trusted network and one instance
+per broker. AutoPaho connects and reconnects over plain MQTT 5 with client
+ID `onkyoctl`. The daemon only publishes. It has no MQTT control topic.
+
+For authentication, set `mqtt_username` and an absolute `mqtt_password_file`
+path. Use a regular file owned by the daemon user with mode `0600` or
+`0400`, one link and one line. An invalid broker address or unreadable
+password file disables publishing. Local commands still work.
+
+| Topic | Retained | Payload |
+| --- | --- | --- |
+| `onkyoctl/state` | Yes | Current state on connect, on changes and every 30 seconds |
+| `onkyoctl/availability` | Yes | `online` on connect and the broker's `offline` will on disconnect, including clean shutdown |
+| `onkyoctl/event` | No | Best-effort playback, connection or command notification |
+
+```json
+{"version":1,"observedAtMs":1797076800000,"airPlayPlaying":false,"bluetoothConnected":true,"bluetoothPlaying":false,"powerOffPending":true,"powerOffAtMs":1797076920000,"lastCommand":{"atMs":1797076790000,"ok":true}}
+```
+
+Use the latest snapshot for current state. `powerOffAtMs` appears only
+while a timer is pending. `lastCommand` appears after the first command.
+A success means the Arduino acknowledged the sequence. RI cannot
+confirm the amplifier's state.
+
+```json
+{"version":1,"occurredAtMs":1797076795000,"kind":"command","outcome":"succeeded"}
+```
+
+Playback (`airplay` or `bluetooth`) can be `started` or `stopped`,
+a `connection` can be `connected` or `disconnected`, and a `command` can
+have `succeeded` or `failed`. Notifications use QoS 0 and can be missed
+or repeated. The controller never waits for delivery. Reconnecting
+refreshes state without replaying missed activity.
+
+Limit readers to trusted clients. Messages reveal when playback occurs.
+They omit command contents, device and media identifiers and error text.
+
 ## Systemd Unit
 
 Use systemd `RuntimeDirectory` so the daemon has a clean socket directory under `/run`.
@@ -347,6 +390,7 @@ Unit tests should cover:
 - Repeated playback starts send repeated wake sequences.
 - Socket request parsing.
 - BlueZ property parsing for `MediaTransport1.State` and `Device1.Connected`.
+- MQTT payload privacy, configuration and a nonblocking observer.
 
 Manual validation steps:
 

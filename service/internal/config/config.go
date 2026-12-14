@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -38,6 +39,11 @@ type Config struct {
 	WakeOnPlaybackStart    bool `toml:"wake_on_playback_start"`
 
 	BluetoothUseTransportState bool `toml:"bluetooth_use_transport_state"`
+
+	// MQTT publishing is off unless MQTTBroker is set.
+	MQTTBroker       string `toml:"mqtt_broker"`
+	MQTTUsername     string `toml:"mqtt_username"`
+	MQTTPasswordFile string `toml:"mqtt_password_file"`
 }
 
 func Default() Config {
@@ -144,6 +150,30 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("max_volume_steps must be positive")
 	}
 
+	return nil
+}
+
+// ValidateMQTT runs separately so an optional publishing error cannot
+// prevent the daemon or a local CLI command from starting.
+func (c Config) ValidateMQTT() error {
+	if c.MQTTBroker == "" {
+		if c.MQTTUsername != "" || c.MQTTPasswordFile != "" {
+			return fmt.Errorf("mqtt_username and mqtt_password_file require mqtt_broker")
+		}
+		return nil
+	}
+	broker, err := netip.ParseAddrPort(c.MQTTBroker)
+	if err != nil || broker.Port() == 0 || !(broker.Addr().IsLoopback() || broker.Addr().IsPrivate()) {
+		return fmt.Errorf("mqtt_broker must be a loopback or private IP address with a port, such as 127.0.0.1:1883")
+	}
+	if c.MQTTPasswordFile != "" {
+		if c.MQTTUsername == "" {
+			return fmt.Errorf("mqtt_password_file requires mqtt_username")
+		}
+		if !filepath.IsAbs(c.MQTTPasswordFile) {
+			return fmt.Errorf("mqtt_password_file must be absolute: %s", c.MQTTPasswordFile)
+		}
+	}
 	return nil
 }
 

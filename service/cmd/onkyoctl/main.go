@@ -21,6 +21,7 @@ import (
 	"onkyoctl/service/internal/bluetooth"
 	"onkyoctl/service/internal/config"
 	"onkyoctl/service/internal/controller"
+	"onkyoctl/service/internal/mqttpub"
 	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
 )
@@ -147,7 +148,12 @@ func serve(configPath string) error {
 	})
 	defer serialClient.Close()
 
-	ctl := controller.New(controller.OptionsFromConfig(cfg, serialClient, logger))
+	ctlOpts := controller.OptionsFromConfig(cfg, serialClient, logger)
+	publisher := newPublisher(cfg, logger)
+	if publisher != nil {
+		ctlOpts.Observer = publisher
+	}
+	ctl := controller.New(ctlOpts)
 	defer ctl.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -155,6 +161,9 @@ func serve(configPath string) error {
 
 	var watcher *bluetooth.Watcher
 	var wg sync.WaitGroup
+	if publisher != nil {
+		wg.Go(func() { publisher.Run(ctx) })
+	}
 	if cfg.BluetoothUseTransportState || cfg.WakeOnBluetoothConnect {
 		watcher = &bluetooth.Watcher{
 			Handler:           ctl,
@@ -186,6 +195,28 @@ func serve(configPath string) error {
 		return fmt.Errorf("serve socket: %w", err)
 	}
 	return nil
+}
+
+// Publishing is optional, even when its configuration is invalid.
+func newPublisher(cfg config.Config, logger *log.Logger) *mqttpub.Publisher {
+	if err := cfg.ValidateMQTT(); err != nil {
+		logger.Printf("mqtt publishing disabled: %v", err)
+		return nil
+	}
+	if cfg.MQTTBroker == "" {
+		return nil
+	}
+	opts := mqttpub.Options{Broker: cfg.MQTTBroker, Username: cfg.MQTTUsername, Logger: logger}
+	if cfg.MQTTPasswordFile != "" {
+		password, err := mqttpub.ReadPasswordFile(cfg.MQTTPasswordFile)
+		if err != nil {
+			logger.Printf("mqtt publishing disabled: %v", err)
+			return nil
+		}
+		opts.Password = password
+	}
+	logger.Printf("mqtt publishing to %s", cfg.MQTTBroker)
+	return mqttpub.New(opts)
 }
 
 func sendClientRequest(req socketapi.Request, wantsStatus bool, jsonOutput bool, socketPath string, stdout io.Writer) error {

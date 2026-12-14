@@ -27,6 +27,13 @@ type Handler interface {
 	BluetoothInactive() error
 }
 
+// StartupHandler is optionally implemented by a Handler that applies a
+// device found connected at startup (playing or not) apart from live
+// changes. Other handlers get BluetoothConnected or BluetoothPlaybackStart.
+type StartupHandler interface {
+	BluetoothFoundAtStartup(playing bool) error
+}
+
 type Watcher struct {
 	Handler           Handler
 	UseTransportState bool
@@ -127,7 +134,7 @@ func (w *Watcher) seedState(logger *log.Logger, conn *dbus.Conn) error {
 
 	for _, event := range w.managedObjectEvents(objects) {
 		logger.Printf("bluetooth: initial path=%s event=%s state=%s", event.Path, event.Kind, event.State)
-		if err := w.dispatch(event); err != nil {
+		if err := w.dispatchInitial(event); err != nil {
 			logger.Printf("bluetooth: dispatch failed: %v", err)
 		}
 	}
@@ -227,6 +234,15 @@ func (w *Watcher) handleSignal(logger *log.Logger, signal *dbus.Signal) {
 			logger.Printf("bluetooth: dispatch failed: %v", err)
 		}
 	}
+}
+
+// dispatchInitial delivers a seed event. managedObjectEvents has already
+// recorded the transport state.
+func (w *Watcher) dispatchInitial(event Event) error {
+	if h, ok := w.Handler.(StartupHandler); ok {
+		return h.BluetoothFoundAtStartup(event.Kind == EventPlaybackStarted)
+	}
+	return w.dispatch(event)
 }
 
 func (w *Watcher) dispatch(event Event) error {
