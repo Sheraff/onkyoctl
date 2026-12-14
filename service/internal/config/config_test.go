@@ -127,7 +127,11 @@ func TestMQTTIsOffByDefaultAndRequiresALocalBroker(t *testing.T) {
 		"mqtt_broker = \"10.0.0.2:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"/etc/onkyoctl/mqtt-password\"",
 	}
 	for _, doc := range valid {
-		if _, err := Parse([]byte(doc + "\n")); err != nil {
+		cfg, err := Parse([]byte(doc + "\n"))
+		if err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+		if err := cfg.ValidateMQTT(); err != nil {
 			t.Fatalf("%s: %v", doc, err)
 		}
 	}
@@ -142,8 +146,12 @@ func TestMQTTIsOffByDefaultAndRequiresALocalBroker(t *testing.T) {
 		"mqtt_broker = \"127.0.0.1:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"mqtt-password\"",
 	}
 	for _, doc := range invalid {
-		if _, err := Parse([]byte(doc + "\n")); err == nil {
-			t.Fatalf("%s parsed without error", doc)
+		cfg, err := Parse([]byte(doc + "\n"))
+		if err != nil {
+			t.Fatalf("optional MQTT settings blocked controller config: %v", err)
+		}
+		if cfg.ValidateMQTT() == nil {
+			t.Fatalf("expected MQTT validation to fail for %s", doc)
 		}
 	}
 }

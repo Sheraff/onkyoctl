@@ -111,9 +111,6 @@ func (c *Config) Validate() error {
 	if c.SerialOpenDelayMS <= 0 {
 		return fmt.Errorf("serial_open_delay_ms must be positive because serial startup requires READY")
 	}
-	if err := c.validateMQTT(); err != nil {
-		return err
-	}
 	if c.PowerOffDelaySeconds < 0 {
 		return fmt.Errorf("power_off_delay_seconds must not be negative")
 	}
@@ -156,9 +153,9 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// validateMQTT accepts only a loopback or private IP literal broker, so the
-// daemon never resolves names or publishes beyond the local network.
-func (c *Config) validateMQTT() error {
+// ValidateMQTT runs separately so an optional publishing error cannot
+// prevent the daemon or a local CLI command from starting.
+func (c Config) ValidateMQTT() error {
 	if c.MQTTBroker == "" {
 		if c.MQTTUsername != "" || c.MQTTPasswordFile != "" {
 			return fmt.Errorf("mqtt_username and mqtt_password_file require mqtt_broker")

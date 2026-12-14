@@ -162,11 +162,7 @@ func serve(configPath string) error {
 	var watcher *bluetooth.Watcher
 	var wg sync.WaitGroup
 	if publisher != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			publisher.Run(ctx)
-		}()
+		wg.Go(func() { publisher.Run(ctx) })
 	}
 	if cfg.BluetoothUseTransportState || cfg.WakeOnBluetoothConnect {
 		watcher = &bluetooth.Watcher{
@@ -201,9 +197,12 @@ func serve(configPath string) error {
 	return nil
 }
 
-// newPublisher returns nil when mqtt_broker is unset. An unreadable
-// password file is logged and leaves the daemon running without MQTT.
+// Publishing is optional, even when its configuration is invalid.
 func newPublisher(cfg config.Config, logger *log.Logger) *mqttpub.Publisher {
+	if err := cfg.ValidateMQTT(); err != nil {
+		logger.Printf("mqtt publishing disabled: %v", err)
+		return nil
+	}
 	if cfg.MQTTBroker == "" {
 		return nil
 	}

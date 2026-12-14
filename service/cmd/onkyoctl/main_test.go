@@ -624,7 +624,7 @@ func (s *cliRecordingSender) wait(t *testing.T) []string {
 	}
 }
 
-func TestNewPublisherIsOffByDefaultAndSurvivesBadPasswordFile(t *testing.T) {
+func TestNewPublisherIsOffByDefaultAndSurvivesBadSettings(t *testing.T) {
 	var logs bytes.Buffer
 	logger := log.New(&logs, "", 0)
 	if p := newPublisher(config.Default(), logger); p != nil || logs.Len() != 0 {
@@ -632,6 +632,11 @@ func TestNewPublisherIsOffByDefaultAndSurvivesBadPasswordFile(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.MQTTBroker = "invalid"
+	if newPublisher(cfg, logger) != nil || !strings.Contains(logs.String(), "mqtt publishing disabled") {
+		t.Fatal("invalid broker should disable only publishing")
+	}
+	logs.Reset()
 	cfg.MQTTBroker = "127.0.0.1:1883"
 	cfg.MQTTUsername = "onkyoctl"
 	cfg.MQTTPasswordFile = filepath.Join(t.TempDir(), "missing")

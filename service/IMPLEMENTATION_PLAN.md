@@ -303,57 +303,43 @@ JSON is acceptable on the Debian side; keep the Arduino protocol simple ASCII.
 
 ### MQTT Publishing
 
-Set `mqtt_broker` to a loopback or private IP address with a port, as in the
-[example configuration](configs/config.example.toml). The daemon publishes
-over plain TCP using MQTT 5 and the fixed client ID `onkyoctl`. Use a trusted
-network and one instance per broker. Grant the publisher write access to
-the three topics below. The daemon subscribes to nothing.
+Publishing is off by default. Set [`mqtt_broker`](configs/config.example.toml)
+to a loopback or private IP and port. Use a trusted network and one instance
+per broker. AutoPaho connects and reconnects over plain MQTT 5 with client
+ID `onkyoctl`. The daemon only publishes. It has no MQTT control topic.
 
-For password authentication, set `mqtt_username` and `mqtt_password_file`.
-Use an absolute path to a regular file owned by the daemon user with mode
-`0600` or `0400`, a single link and one line. An unreadable password file
-disables publishing and logs a warning.
+For authentication, set `mqtt_username` and an absolute `mqtt_password_file`
+path. Use a regular file owned by the daemon user with mode `0600` or
+`0400`, one link and one line. An invalid broker address or unreadable
+password file disables publishing. Local commands still work.
 
 | Topic | Retained | Payload |
 | --- | --- | --- |
-| `onkyoctl/availability` | Yes | `online` on connection, `offline` on shutdown or via the broker's last will |
-| `onkyoctl/state` | Yes | Complete snapshot on connection, on change and every 30 seconds while quiet |
-| `onkyoctl/event` | No | One playback or connection transition or completed command |
-
-Use `observedAtMs` to judge the age of the snapshot. Rapid changes can
-share one snapshot of the latest state. `powerOffAtMs` appears only while
-the timer is pending. `lastCommand` appears after the first command finishes.
+| `onkyoctl/state` | Yes | Current state on connect, on changes and every 30 seconds |
+| `onkyoctl/availability` | Yes | `online` on connect and the broker's `offline` will on disconnect, including clean shutdown |
+| `onkyoctl/event` | No | Best-effort playback, connection or command notification |
 
 ```json
 {"version":1,"observedAtMs":1797076800000,"airPlayPlaying":false,"bluetoothConnected":true,"bluetoothPlaying":false,"powerOffPending":true,"powerOffAtMs":1797076920000,"lastCommand":{"atMs":1797076790000,"ok":true}}
 ```
 
-| Event kind | Possible outcomes |
-| --- | --- |
-| `airplay` | `started`, `stopped` |
-| `bluetooth` | `started`, `stopped` (including a disconnect during playback) |
-| `connection` | `connected`, `disconnected` |
-| `command` | `succeeded`, `failed` |
+Use the latest snapshot for current state. `powerOffAtMs` appears only
+while a timer is pending. `lastCommand` appears after the first command.
+A success means the Arduino acknowledged the sequence. RI cannot
+confirm the amplifier's state.
 
 ```json
-{"version":1,"id":"k3j9x0q2m1a-7","occurredAtMs":1797076795000,"kind":"command","outcome":"succeeded"}
+{"version":1,"occurredAtMs":1797076795000,"kind":"command","outcome":"succeeded"}
 ```
 
-Messages use QoS 1. Deduplicate events by `id`. Distinct events can share a
-millisecond. Startup discovery, repeated state callbacks and heartbeats
-generate no transition events. Each completed request produces one command
-event, even if it takes multiple serial chunks. Refused or skipped commands
-produce none. Success means the Arduino acknowledged the sequence. RI
-cannot confirm the amplifier's state.
+Playback (`airplay` or `bluetooth`) can be `started` or `stopped`,
+a `connection` can be `connected` or `disconnected`, and a `command` can
+have `succeeded` or `failed`. Notifications use QoS 0 and can be missed
+or repeated. The controller never waits for delivery. Reconnecting
+refreshes state without replaying missed activity.
 
-The controller never waits for the broker. The publisher keeps the latest
-state and a bounded queue of 32 events in memory. An outage or a full queue
-can lose events. Reconnects use backoff from one second to a minute and
-publish a fresh snapshot without replaying past events.
-
-These messages reveal when playback and commands occur. Restrict subscriber
-access accordingly. Payloads omit command names and arguments, device and
-media identifiers, error text and credentials.
+Limit readers to trusted clients. Messages reveal when playback occurs.
+They omit command contents, device and media identifiers and error text.
 
 ## Systemd Unit
 
@@ -404,7 +390,7 @@ Unit tests should cover:
 - Repeated playback starts send repeated wake sequences.
 - Socket request parsing.
 - BlueZ property parsing for `MediaTransport1.State` and `Device1.Connected`.
-- MQTT snapshots, transition identity, queue limits, loss of contact, reconnect and clean shutdown.
+- MQTT payload privacy, configuration and a nonblocking observer.
 
 Manual validation steps:
 

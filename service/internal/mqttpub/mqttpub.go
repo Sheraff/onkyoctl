@@ -1,25 +1,23 @@
-// Package mqttpub publishes the controller's state and transitions to a
-// local MQTT broker. It keeps one connection in its own goroutine and never
-// blocks the controller: Observe only records the latest status and queues
-// a bounded number of events while a connection is up.
+// Package mqttpub publishes controller state and best-effort notifications
+// to a local MQTT 5 broker. AutoPaho handles connections and keepalive.
 package mqttpub
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 
 	"onkyoctl/service/internal/controller"
@@ -30,8 +28,9 @@ const (
 	AvailabilityTopic = "onkyoctl/availability"
 	EventTopic        = "onkyoctl/event"
 
-	clientID        = "onkyoctl"
-	maxQueuedEvents = 32
+	clientID  = "onkyoctl"
+	heartbeat = 30 * time.Second
+	timeout   = 5 * time.Second // dial, CONNACK and each write
 )
 
 type Options struct {
@@ -42,30 +41,16 @@ type Options struct {
 }
 
 type Publisher struct {
-	opts   Options
-	logger *log.Logger
-	now    func() time.Time
-	dial   func(ctx context.Context) (net.Conn, error)
+	opts Options
+	up   chan struct{} // a connection came up
 
-	heartbeat  time.Duration // republish an unchanged state this often
-	timeout    time.Duration // dial, CONNACK, PUBACK and each write
-	minBackoff time.Duration
-	maxBackoff time.Duration
+	// changed holds at most one pending change: the events of one Observe
+	// call. When it is full, later events are dropped, but the state below
+	// is still replaced, so the pending change publishes the latest state.
+	changed chan []controller.Event
 
-	idPrefix string
-	wake     chan struct{}
-
-	// stateMs is the ObservedAtMs of the last state sent; only Run uses it.
-	// Readers keep one snapshot per millisecond, so a changed state is
-	// never sent in the same millisecond as the previous one.
-	stateMs int64
-
-	mu        sync.Mutex
-	state     stateMessage // ObservedAtMs is set when sampled
-	events    []eventMessage
-	accepting bool // events are queued only while connected
-	dropped   int
-	seq       uint64
+	mu    sync.Mutex
+	state stateMessage
 }
 
 type stateMessage struct {
@@ -86,62 +71,40 @@ type commandMessage struct {
 
 type eventMessage struct {
 	Version      int    `json:"version"`
-	ID           string `json:"id"`
 	OccurredAtMs int64  `json:"occurredAtMs"`
 	Kind         string `json:"kind"`
 	Outcome      string `json:"outcome"`
 }
 
 func New(opts Options) *Publisher {
-	logger := opts.Logger
-	if logger == nil {
-		logger = log.New(io.Discard, "", 0)
+	if opts.Logger == nil {
+		opts.Logger = log.New(io.Discard, "", 0)
 	}
-	p := &Publisher{
-		opts:       opts,
-		logger:     logger,
-		now:        time.Now,
-		heartbeat:  30 * time.Second,
-		timeout:    5 * time.Second,
-		minBackoff: time.Second,
-		maxBackoff: time.Minute,
-		idPrefix:   strconv.FormatUint(rand.Uint64(), 36),
-		wake:       make(chan struct{}, 1),
-		state:      stateMessage{Version: 1},
+	return &Publisher{
+		opts:    opts,
+		up:      make(chan struct{}, 1),
+		changed: make(chan []controller.Event, 1),
+		state:   stateMessage{Version: 1},
 	}
-	p.dial = func(ctx context.Context) (net.Conn, error) {
-		d := net.Dialer{Timeout: p.timeout}
-		return d.DialContext(ctx, "tcp", opts.Broker)
-	}
-	return p
 }
 
-// Observe implements controller.Observer. It keeps only the latest status;
-// events are dropped while disconnected, so none are replayed late.
+// Observe implements controller.Observer. It runs under the controller lock,
+// so it only records the latest state and hands the events off without
+// waiting. The controller builds a fresh events slice for every call.
 func (p *Publisher) Observe(status controller.Status, events []controller.Event) {
 	p.mu.Lock()
 	p.state = stateOf(status)
-	if p.accepting {
-		for _, e := range events {
-			if len(p.events) == maxQueuedEvents {
-				p.dropped++
-				continue
-			}
-			p.seq++
-			p.events = append(p.events, eventMessage{
-				Version:      1,
-				ID:           p.idPrefix + "-" + strconv.FormatUint(p.seq, 10),
-				OccurredAtMs: e.At.UnixMilli(),
-				Kind:         e.Kind,
-				Outcome:      e.Outcome,
-			})
-		}
-	}
 	p.mu.Unlock()
 	select {
-	case p.wake <- struct{}{}:
-	default:
+	case p.changed <- events:
+	default: // a change is already pending and will carry this state
 	}
+}
+
+func (p *Publisher) currentState() stateMessage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state
 }
 
 func stateOf(s controller.Status) stateMessage {
@@ -161,194 +124,92 @@ func stateOf(s controller.Status) stateMessage {
 	return m
 }
 
-// Run connects, publishes and reconnects with backoff until ctx is done,
-// then marks the daemon offline and disconnects.
-func (p *Publisher) Run(ctx context.Context) {
-	backoff := p.minBackoff
-	lastErr := ""
-	for {
-		connected, err := p.session(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if connected {
-			backoff = p.minBackoff
-			lastErr = ""
-		}
-		if msg := err.Error(); msg != lastErr {
-			p.logger.Printf("mqtt: %s; retrying with backoff", msg)
-			lastErr = msg
-		}
-		t := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-		backoff = min(2*backoff, p.maxBackoff)
-	}
+func eventOf(e controller.Event) eventMessage {
+	return eventMessage{Version: 1, OccurredAtMs: e.At.UnixMilli(), Kind: e.Kind, Outcome: e.Outcome}
 }
 
-func (p *Publisher) session(ctx context.Context) (bool, error) {
-	conn, err := p.dial(ctx)
-	if err != nil {
-		return false, fmt.Errorf("connect %s: %w", p.opts.Broker, err)
-	}
-	client := paho.NewClient(paho.ClientConfig{
-		Conn:          &lockedConn{Conn: conn, timeout: p.timeout},
-		PacketTimeout: p.timeout,
-	})
-	receiveMax := uint16(1) // nothing is subscribed; keep paho's inbound buffer minimal
-	connect := &paho.Connect{
-		ClientID:   clientID,
-		CleanStart: true,
-		KeepAlive:  30,
-		Properties: &paho.ConnectProperties{ReceiveMaximum: &receiveMax},
+func (p *Publisher) config() autopaho.ClientConfig {
+	return autopaho.ClientConfig{
+		ServerUrls:                    []*url.URL{{Scheme: "mqtt", Host: p.opts.Broker}},
+		KeepAlive:                     30,
+		CleanStartOnInitialConnection: true,
+		ConnectTimeout:                timeout,
+		ConnectUsername:               p.opts.Username,
+		ConnectPassword:               p.opts.Password,
 		WillMessage: &paho.WillMessage{
 			Topic: AvailabilityTopic, Payload: []byte("offline"), QoS: 1, Retain: true,
 		},
+		// A normal stop still asks the broker to publish the offline will.
+		DisconnectPacketBuilder: func() *paho.Disconnect {
+			return &paho.Disconnect{ReasonCode: packets.DisconnectDisconnectWithWillMessage}
+		},
+		// Dial directly so the private connection never goes through a proxy.
+		AttemptConnection: func(ctx context.Context, _ autopaho.ClientConfig, u *url.URL) (net.Conn, error) {
+			d := net.Dialer{Timeout: timeout}
+			conn, err := d.DialContext(ctx, "tcp", u.Host)
+			if err != nil {
+				return nil, err
+			}
+			return &boundedConn{Conn: conn}, nil
+		},
+		OnConnectionUp: func(*autopaho.ConnectionManager, *paho.Connack) {
+			p.opts.Logger.Printf("mqtt: connected to %s", p.opts.Broker)
+			select {
+			case p.up <- struct{}{}:
+			default:
+			}
+		},
+		OnConnectionDown: func() bool {
+			p.opts.Logger.Printf("mqtt: connection to %s lost", p.opts.Broker)
+			return true // keep reconnecting
+		},
+		ClientConfig: paho.ClientConfig{ClientID: clientID},
 	}
-	if p.opts.Username != "" {
-		connect.Username, connect.UsernameFlag = p.opts.Username, true
-	}
-	if len(p.opts.Password) > 0 {
-		connect.Password, connect.PasswordFlag = p.opts.Password, true
-	}
-	connectCtx, cancel := context.WithTimeout(ctx, p.timeout)
-	_, err = client.Connect(connectCtx, connect)
-	cancel()
-	if err != nil {
-		conn.Close()
-		return false, fmt.Errorf("connect %s: %w", p.opts.Broker, err)
-	}
-
-	p.setAccepting(true)
-	defer p.setAccepting(false)
-	p.logger.Printf("mqtt: connected to %s", p.opts.Broker)
-
-	err = p.publishLoop(ctx, client)
-	if ctx.Err() != nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = p.publish(stopCtx, client, AvailabilityTopic, true, []byte("offline"))
-		cancel()
-		if err == nil {
-			client.Disconnect(&paho.Disconnect{ReasonCode: 0})
-			return true, nil
-		}
-	}
-	// Drop the connection without DISCONNECT so the broker sends the will.
-	conn.Close()
-	<-client.Done()
-	return true, err
 }
 
-func (p *Publisher) publishLoop(ctx context.Context, client *paho.Client) error {
-	if err := p.publish(ctx, client, AvailabilityTopic, true, []byte("online")); err != nil {
-		return err
+// Run publishes until ctx is done, then disconnects with the offline will.
+func (p *Publisher) Run(ctx context.Context) {
+	cm, err := autopaho.NewConnection(ctx, p.config())
+	if err != nil {
+		p.opts.Logger.Printf("mqtt: %v", err)
+		return
 	}
-	heartbeat := time.NewTimer(p.heartbeat)
-	defer heartbeat.Stop()
-	var sent stateMessage
-	force := true // a fresh snapshot on every connection
-	// settle fires once the clock may have left the last state's
-	// millisecond; the newest state is then sampled again. It is armed at
-	// most once per clock reading, so a frozen clock waits for the next
-	// wake instead of spinning.
-	var settle <-chan time.Time
-	var settleFrom time.Time
+	// QoS 0, no retries. The next change, connection or tick refreshes state.
+	publish := func(topic string, retain bool, payload []byte) {
+		_, _ = cm.Publish(ctx, &paho.Publish{Topic: topic, Retain: retain, Payload: payload})
+	}
+	tick := time.NewTicker(heartbeat)
+	defer tick.Stop()
 	for {
-		events, dropped := p.takeEvents()
-		if dropped > 0 {
-			p.logger.Printf("mqtt: dropped %d events while the queue was full", dropped)
-		}
-		for _, e := range events {
-			payload, _ := json.Marshal(e)
-			if err := p.publish(ctx, client, EventTopic, false, payload); err != nil {
-				return err
-			}
-		}
-		state, at := p.sample()
-		if force || state != sent {
-			switch ms := at.UnixMilli(); {
-			case ms != p.stateMs:
-				msg := state
-				msg.ObservedAtMs = ms
-				p.stateMs = ms // spent even if the publish fails: the broker may have it
-				payload, _ := json.Marshal(msg)
-				if err := p.publish(ctx, client, StateTopic, true, payload); err != nil {
-					return err
-				}
-				sent, force, settle = state, false, nil
-				heartbeat.Reset(p.heartbeat)
-			case settle == nil && !at.Equal(settleFrom):
-				settleFrom = at
-				settle = time.After(time.UnixMilli(ms + 1).Sub(at))
-			}
-		}
 		select {
-		case <-ctx.Done():
-			return nil
-		case <-client.Done():
-			return errors.New("connection lost")
-		case <-p.wake:
-		case <-settle:
-			settle = nil
-		case <-heartbeat.C:
-			force = true
+		case <-cm.Done():
+			return
+		case <-p.up:
+			publish(AvailabilityTopic, true, []byte("online"))
+		case events := <-p.changed:
+			for _, e := range events {
+				payload, _ := json.Marshal(eventOf(e))
+				publish(EventTopic, false, payload)
+			}
+		case <-tick.C:
 		}
+		state := p.currentState()
+		state.ObservedAtMs = time.Now().UnixMilli()
+		payload, _ := json.Marshal(state)
+		publish(StateTopic, true, payload)
 	}
 }
 
-func (p *Publisher) publish(ctx context.Context, client *paho.Client, topic string, retain bool, payload []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err // paho may still send on a done context
-	}
-	ctx, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
-	_, err := client.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Retain: retain, Payload: payload})
-	if err != nil {
-		return fmt.Errorf("publish %s: %w", topic, err)
-	}
-	return nil
-}
-
-func (p *Publisher) setAccepting(on bool) {
-	p.mu.Lock()
-	p.accepting = on
-	p.events = nil
-	p.dropped = 0
-	p.mu.Unlock()
-}
-
-func (p *Publisher) takeEvents() ([]eventMessage, int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	events, dropped := p.events, p.dropped
-	p.events, p.dropped = nil, 0
-	return events, dropped
-}
-
-// sample returns the latest state with the time it was read: nothing can
-// change it between the two.
-func (p *Publisher) sample() (stateMessage, time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.state, p.now()
-}
-
-// lockedConn bounds every write, so a stalled broker cannot hold the
-// publisher (or shutdown) indefinitely. paho writes each packet in several
-// writes and its pinger writes concurrently; it holds the Locker around a
-// whole packet so packets never interleave.
-type lockedConn struct {
+// boundedConn bounds every write, so a stalled broker cannot hold the
+// publisher or shutdown indefinitely. paho locks a connection that is a
+// sync.Locker around each packet, which keeps concurrent packets whole.
+type boundedConn struct {
 	net.Conn
 	sync.Mutex
-	timeout time.Duration
 }
 
-func (c *lockedConn) Write(b []byte) (int, error) {
-	c.Conn.SetWriteDeadline(time.Now().Add(c.timeout))
+func (c *boundedConn) Write(b []byte) (int, error) {
+	c.Conn.SetWriteDeadline(time.Now().Add(timeout))
 	return c.Conn.Write(b)
 }
 

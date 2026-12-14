@@ -27,8 +27,8 @@ type Event struct {
 }
 
 // Observer receives the status after every change, in order, with the
-// transitions that change caused (often none, such as a timer update). It
-// is called with the controller lock held, so it must not block or call
+// transitions since the previous call (often none, such as a timer update).
+// It is called with the controller lock held, so it must not block or call
 // back into the controller.
 type Observer interface {
 	Observe(Status, []Event)
@@ -121,6 +121,7 @@ type Controller struct {
 	powerOffGen        uint64
 	lastCommand        *LastCommand
 	closed             bool
+	observed           Status // last status given to the observer
 }
 
 type sequenceRequest struct {
@@ -258,14 +259,10 @@ func (c *Controller) AirPlayPlaybackStart() error {
 	if c.closed {
 		return ErrClosed
 	}
-	var events []Event
-	if !c.airPlayPlaying {
-		events = append(events, c.eventLocked("airplay", "started"))
-	}
 	c.airPlayPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: AirPlay playback started")
-	c.notifyLocked(events...)
+	c.notifyLocked()
 	if c.wakeOnPlaybackStart {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -278,19 +275,15 @@ func (c *Controller) AirPlayInactive() error {
 	if c.closed {
 		return ErrClosed
 	}
-	var events []Event
-	if c.airPlayPlaying {
-		events = append(events, c.eventLocked("airplay", "stopped"))
-	}
 	c.airPlayPlaying = false
 	c.logger.Printf("controller: AirPlay inactive")
 	c.startPowerOffTimerIfInactiveLocked()
-	c.notifyLocked(events...)
+	c.notifyLocked()
 	return nil
 }
 
 func (c *Controller) BluetoothConnected() error {
-	return c.connectBluetooth(true)
+	return c.connectBluetooth(false)
 }
 
 // BluetoothFoundAtStartup applies a device that was already connected,
@@ -299,26 +292,25 @@ func (c *Controller) BluetoothConnected() error {
 // reports no transition: the change happened before the daemon knew.
 func (c *Controller) BluetoothFoundAtStartup(playing bool) error {
 	if playing {
-		return c.startBluetoothPlayback(false)
+		return c.startBluetoothPlayback(true)
 	}
-	return c.connectBluetooth(false)
+	return c.connectBluetooth(true)
 }
 
-func (c *Controller) connectBluetooth(report bool) error {
+func (c *Controller) connectBluetooth(atStartup bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
-	var events []Event
-	if report && !c.bluetoothConnected {
-		events = append(events, c.eventLocked("connection", "connected"))
-	}
 	c.bluetoothConnected = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth connected")
 	c.startPowerOffTimerIfInactiveLocked()
-	c.notifyLocked(events...)
+	if atStartup { // already seen: no transition to report
+		c.observed.BluetoothConnected, c.observed.BluetoothPlaying = c.bluetoothConnected, c.bluetoothPlaying
+	}
+	c.notifyLocked()
 	if c.wakeOnBluetoothConnect {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -331,44 +323,33 @@ func (c *Controller) BluetoothDisconnected() error {
 	if c.closed {
 		return ErrClosed
 	}
-	var events []Event
-	if c.bluetoothPlaying {
-		events = append(events, c.eventLocked("bluetooth", "stopped"))
-	}
-	if c.bluetoothConnected {
-		events = append(events, c.eventLocked("connection", "disconnected"))
-	}
 	c.bluetoothConnected = false
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth disconnected")
 	c.startPowerOffTimerIfInactiveLocked()
-	c.notifyLocked(events...)
+	c.notifyLocked()
 	return nil
 }
 
 func (c *Controller) BluetoothPlaybackStart() error {
-	return c.startBluetoothPlayback(true)
+	return c.startBluetoothPlayback(false)
 }
 
-func (c *Controller) startBluetoothPlayback(report bool) error {
+func (c *Controller) startBluetoothPlayback(atStartup bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
 	wasPlaying := c.bluetoothPlaying
-	var events []Event
-	if report && !c.bluetoothConnected {
-		events = append(events, c.eventLocked("connection", "connected"))
-	}
-	if report && !wasPlaying {
-		events = append(events, c.eventLocked("bluetooth", "started"))
-	}
 	c.bluetoothConnected = true
 	c.bluetoothPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth playback started")
-	c.notifyLocked(events...)
+	if atStartup { // already seen: no transition to report
+		c.observed.BluetoothConnected, c.observed.BluetoothPlaying = c.bluetoothConnected, c.bluetoothPlaying
+	}
+	c.notifyLocked()
 	if c.wakeOnPlaybackStart && !wasPlaying {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -381,14 +362,10 @@ func (c *Controller) BluetoothInactive() error {
 	if c.closed {
 		return ErrClosed
 	}
-	var events []Event
-	if c.bluetoothPlaying {
-		events = append(events, c.eventLocked("bluetooth", "stopped"))
-	}
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth playback inactive")
 	c.startPowerOffTimerIfInactiveLocked()
-	c.notifyLocked(events...)
+	c.notifyLocked()
 	return nil
 }
 
@@ -594,11 +571,9 @@ func (c *Controller) recordLastCommand(action string, codes []string, steps int,
 		At:     c.nowFunc(),
 		OK:     err == nil,
 	}
-	if err != nil {
-		cmd.Error = err.Error()
-	}
 	outcome := "succeeded"
 	if err != nil {
+		cmd.Error = err.Error()
 		outcome = "failed"
 	}
 	c.mu.Lock()
@@ -607,14 +582,31 @@ func (c *Controller) recordLastCommand(action string, codes []string, steps int,
 	c.mu.Unlock()
 }
 
-func (c *Controller) eventLocked(kind, outcome string) Event {
-	return Event{Kind: kind, Outcome: outcome, At: c.nowFunc()}
-}
-
-func (c *Controller) notifyLocked(events ...Event) {
-	if c.observer != nil {
-		c.observer.Observe(c.statusLocked(), events)
+// notifyLocked gives the observer the status, the playback and connection
+// transitions since the status it last saw, then any extra events.
+func (c *Controller) notifyLocked(extra ...Event) {
+	if c.observer == nil {
+		return
 	}
+	status := c.statusLocked()
+	prev := c.observed
+	c.observed = status
+	at := c.nowFunc()
+	var events []Event
+	changed := func(was, is bool, kind, on, off string) {
+		if was == is {
+			return
+		}
+		outcome := off
+		if is {
+			outcome = on
+		}
+		events = append(events, Event{Kind: kind, Outcome: outcome, At: at})
+	}
+	changed(prev.AirPlayPlaying, status.AirPlayPlaying, "airplay", "started", "stopped")
+	changed(prev.BluetoothConnected, status.BluetoothConnected, "connection", "connected", "disconnected")
+	changed(prev.BluetoothPlaying, status.BluetoothPlaying, "bluetooth", "started", "stopped")
+	c.observer.Observe(status, append(events, extra...))
 }
 
 func (c *Controller) playbackActive() bool {
