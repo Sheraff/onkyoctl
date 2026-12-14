@@ -38,6 +38,9 @@ type Config struct {
 	WakeOnPlaybackStart    bool `toml:"wake_on_playback_start"`
 
 	BluetoothUseTransportState bool `toml:"bluetooth_use_transport_state"`
+
+	// MetricsPort enables GET /metrics on 127.0.0.1 at this port. 0 disables it.
+	MetricsPort int `toml:"metrics_port"`
 }
 
 func Default() Config {
@@ -104,6 +107,9 @@ func (c *Config) Validate() error {
 	}
 	if c.SerialOpenDelayMS <= 0 {
 		return fmt.Errorf("serial_open_delay_ms must be positive because serial startup requires READY")
+	}
+	if c.MetricsPort < 0 || c.MetricsPort > 65535 {
+		return fmt.Errorf("metrics_port must be between 1 and 65535, or 0 to disable")
 	}
 	if c.PowerOffDelaySeconds < 0 {
 		return fmt.Errorf("power_off_delay_seconds must not be negative")

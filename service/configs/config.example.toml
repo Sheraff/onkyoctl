@@ -21,3 +21,6 @@ wake_on_bluetooth_connect = true
 wake_on_playback_start = true
 
 bluetooth_use_transport_state = true
+
+# Serve GET /metrics on 127.0.0.1 at this port. 0 or unset disables it.
+# metrics_port = 9464

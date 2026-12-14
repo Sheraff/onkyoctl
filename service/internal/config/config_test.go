@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestDefaultUsesValidatedHardwareSettings(t *testing.T) {
 	cfg := Default()
@@ -112,5 +115,28 @@ serial_open_delay = 7000
 `))
 	if err == nil {
 		t.Fatalf("Parse succeeded, want unknown field error")
+	}
+}
+
+func TestMetricsPortDefaultsOffAndValidatesRange(t *testing.T) {
+	if port := Default().MetricsPort; port != 0 {
+		t.Fatalf("default MetricsPort = %d, want 0 (disabled)", port)
+	}
+	for _, port := range []int{1, 9464, 65535} {
+		cfg, err := Parse([]byte(fmt.Sprintf("metrics_port = %d\n", port)))
+		if err != nil {
+			t.Fatalf("metrics_port = %d: %v", port, err)
+		}
+		if cfg.MetricsPort != port {
+			t.Fatalf("MetricsPort = %d, want %d", cfg.MetricsPort, port)
+		}
+	}
+	for _, port := range []int{-1, 65536} {
+		if _, err := Parse([]byte(fmt.Sprintf("metrics_port = %d\n", port))); err == nil {
+			t.Fatalf("metrics_port = %d parsed without error", port)
+		}
+	}
+	if _, err := Parse([]byte(`metrics_port = "9464"` + "\n")); err == nil {
+		t.Fatalf("string metrics_port parsed without error")
 	}
 }

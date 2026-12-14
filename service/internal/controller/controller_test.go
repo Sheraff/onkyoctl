@@ -1,13 +1,21 @@
 package controller
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"onkyoctl/service/internal/metrics"
 )
 
 var testWakeCodes = []string{"0x0D9", "0x020"}
@@ -731,6 +739,254 @@ func TestSkippedAutoOffDoesNotOverwriteLastCommand(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LastCommand = %#v, want %#v (skipped auto-off should not overwrite)", got, want)
 	}
+}
+
+func TestCommandMetricsCountEveryCompletionBetweenScrapes(t *testing.T) {
+	sender := &failingNthSender{
+		failOnCall: 2,
+		err:        errors.New("serial timeout"),
+		ch:         make(chan sentSequence, 16),
+	}
+	clock := &fakeClock{}
+	rec := metrics.NewRecorder(time.Unix(0, 0))
+	ctl := newObservedTestController(sender, clock, rec)
+	defer ctl.Close()
+
+	before := scrapeCommandMetrics(t, rec)
+	if before != (commandMetrics{}) {
+		t.Fatalf("initial scrape = %+v, want zeros", before)
+	}
+
+	// Two completions between scrapes: a successful wake, then a failed off.
+	if err := ctl.Wake(); err != nil {
+		t.Fatalf("Wake returned error: %v", err)
+	}
+	sender.wait(t)
+	if err := ctl.Off(); err != nil {
+		t.Fatalf("Off returned error: %v", err)
+	}
+	sender.wait(t)
+	last := waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "off"
+	})
+
+	after := scrapeCommandMetrics(t, rec)
+	want := commandMetrics{success: 1, failure: 1, count: 2, inf: 2}
+	if after.withoutSum() != want {
+		t.Fatalf("scrape after two completions = %+v, want %+v", after, want)
+	}
+	// Status keeps only the latest outcome; the earlier wake is visible
+	// only as an aggregate increment.
+	if last.OK || last.Error != "serial timeout" {
+		t.Fatalf("LastCommand = %#v, want only the failed off", last)
+	}
+
+	// A volume repeat split into three serial chunks is one execution.
+	if err := ctl.Volume("up", 20); err != nil {
+		t.Fatalf("Volume returned error: %v", err)
+	}
+	for range 3 {
+		sender.wait(t)
+	}
+	waitLastCommand(t, ctl, func(cmd *LastCommand) bool {
+		return cmd != nil && cmd.Action == "volume up"
+	})
+	sender.assertNoSequence(t)
+
+	got := scrapeCommandMetrics(t, rec)
+	want = commandMetrics{success: 2, failure: 1, count: 3, inf: 3}
+	if got.withoutSum() != want {
+		t.Fatalf("scrape after chunked volume = %+v, want %+v", got, want)
+	}
+	if got.sum < after.sum {
+		t.Fatalf("duration sum decreased: %v -> %v", after.sum, got.sum)
+	}
+}
+
+func TestSkippedAutoOffIsNotAnExecution(t *testing.T) {
+	sender := newBlockingFirstSender()
+	clock := &fakeClock{}
+	rec := metrics.NewRecorder(time.Unix(0, 0))
+	ctl := New(Options{
+		Sender:          sender,
+		CommandObserver: rec,
+
+		WakeCodes:     testWakeCodes,
+		WakeGapMS:     testWakeGapMS,
+		PowerOffCodes: []string{"0x0DA"},
+		PowerOffDelay: time.Minute,
+
+		VolumeUpCode:    "0x002",
+		VolumeDownCode:  "0x003",
+		VolumeStepGapMS: 50,
+		MaxVolumeSteps:  40,
+
+		AfterFunc: clock.AfterFunc,
+	})
+	defer ctl.Close()
+
+	if err := ctl.Volume("up", 2); err != nil {
+		t.Fatalf("Volume returned error: %v", err)
+	}
+	sender.waitFirstStarted(t)
+	if err := ctl.AirPlayInactive(); err != nil {
+		t.Fatalf("AirPlayInactive returned error: %v", err)
+	}
+	clock.last(t).Fire()
+	if err := ctl.AirPlayPlaybackStart(); err != nil {
+		t.Fatalf("AirPlayPlaybackStart returned error: %v", err)
+	}
+	sender.releaseFirst()
+	sender.wait(t)
+
+	// A wake queued behind the skipped auto-off proves the worker passed it.
+	if err := ctl.Wake(); err != nil {
+		t.Fatalf("Wake returned error: %v", err)
+	}
+	if seq := sender.wait(t); !reflect.DeepEqual(seq.codes, testWakeCodes) {
+		t.Fatalf("sequence = %#v, want wake (auto-off must be skipped)", seq)
+	}
+	waitLastCommand(t, ctl, func(cmd *LastCommand) bool { return cmd != nil && cmd.Action == "wake" })
+
+	got := scrapeCommandMetrics(t, rec).withoutSum()
+	if want := (commandMetrics{success: 2, count: 2, inf: 2}); got != want {
+		t.Fatalf("scrape = %+v, want only the volume and wake executions %+v", got, want)
+	}
+}
+
+func TestCommandMetricsRejectedRequestsAreNotExecutions(t *testing.T) {
+	rec := metrics.NewRecorder(time.Unix(0, 0))
+	ctl := newObservedTestController(newRecordingSender(), &fakeClock{}, rec)
+	if err := ctl.Volume("up", 41); err == nil {
+		t.Fatalf("Volume above max_volume_steps returned nil error")
+	}
+	if err := ctl.Volume("sideways", 1); err == nil {
+		t.Fatalf("unknown volume direction returned nil error")
+	}
+	ctl.Close()
+	if err := ctl.Wake(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Wake after Close = %v, want ErrClosed", err)
+	}
+	if got := scrapeCommandMetrics(t, rec); got != (commandMetrics{}) {
+		t.Fatalf("scrape = %+v, want zeros", got)
+	}
+}
+
+func TestCommandMetricsConcurrentCommandsAndScrapes(t *testing.T) {
+	rec := metrics.NewRecorder(time.Unix(0, 0))
+	ctl := newObservedTestController(nil, &fakeClock{}, rec)
+	defer ctl.Close()
+
+	const workers, perWorker = 4, 6
+	stop := make(chan struct{})
+	var scrapes sync.WaitGroup
+	scrapes.Add(1)
+	go func() {
+		defer scrapes.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				scrapeCommandMetrics(t, rec)
+				ctl.Status()
+			}
+		}
+	}()
+
+	var senders sync.WaitGroup
+	for range workers {
+		senders.Add(1)
+		go func() {
+			defer senders.Done()
+			for range perWorker {
+				if err := ctl.Wake(); err != nil {
+					t.Errorf("Wake returned error: %v", err)
+				}
+			}
+		}()
+	}
+	senders.Wait()
+
+	want := commandMetrics{success: workers * perWorker, count: workers * perWorker, inf: workers * perWorker}
+	deadline := time.Now().Add(time.Second)
+	var got commandMetrics
+	for time.Now().Before(deadline) {
+		if got = scrapeCommandMetrics(t, rec); got.withoutSum() == want {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stop)
+	scrapes.Wait()
+	if got.withoutSum() != want {
+		t.Fatalf("scrape = %+v, want %+v", got, want)
+	}
+}
+
+type commandMetrics struct {
+	success, failure, count, inf float64
+	sum                          float64
+}
+
+func (m commandMetrics) withoutSum() commandMetrics {
+	m.sum = 0
+	return m
+}
+
+// scrapeCommandMetrics reads the recorder through its HTTP handler, as a
+// scraper would, and returns the command families.
+func scrapeCommandMetrics(t *testing.T, h http.Handler) commandMetrics {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if w.Code != http.StatusOK {
+		t.Errorf("scrape status = %d", w.Code)
+		return commandMetrics{}
+	}
+	values := map[string]float64{}
+	sc := bufio.NewScanner(bytes.NewReader(w.Body.Bytes()))
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := strings.LastIndexByte(line, ' ')
+		v, err := strconv.ParseFloat(line[i+1:], 64)
+		if err != nil {
+			t.Errorf("bad sample %q", line)
+			return commandMetrics{}
+		}
+		values[line[:i]] = v
+	}
+	return commandMetrics{
+		success: values[`command_executions_total{result="success"}`],
+		failure: values[`command_executions_total{result="failure"}`],
+		count:   values["command_execution_duration_seconds_count"],
+		inf:     values[`command_execution_duration_seconds_bucket{le="+Inf"}`],
+		sum:     values["command_execution_duration_seconds_sum"],
+	}
+}
+
+func newObservedTestController(sender SequenceSender, clock *fakeClock, observer CommandObserver) *Controller {
+	return New(Options{
+		Sender:          sender,
+		CommandObserver: observer,
+
+		WakeCodes: testWakeCodes,
+		WakeGapMS: testWakeGapMS,
+
+		PowerOffCodes: []string{"0x0DA"},
+		PowerOffGapMS: 0,
+		PowerOffDelay: time.Minute,
+
+		VolumeUpCode:    "0x002",
+		VolumeDownCode:  "0x003",
+		VolumeStepGapMS: 50,
+		MaxVolumeSteps:  40,
+
+		AfterFunc: clock.AfterFunc,
+	})
 }
 
 func newTestController(sender SequenceSender, clock *fakeClock) *Controller {

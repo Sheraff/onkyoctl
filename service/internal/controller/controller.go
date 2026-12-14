@@ -19,9 +19,21 @@ type SequenceSender interface {
 	SendSequence(ctx context.Context, gapMS int, codes []string) error
 }
 
+// CommandObserver is told about each completed command execution: one call
+// per queued request the worker sends, however many serial chunks it took,
+// with whether it succeeded and how long it took. Skipped requests and
+// requests rejected before queueing are not executions. Observers must be
+// safe for concurrent use and must not block.
+type CommandObserver interface {
+	ObserveCommand(ok bool, duration time.Duration)
+}
+
 type Options struct {
 	Sender SequenceSender
 	Logger *log.Logger
+
+	// CommandObserver, when set, receives every completed execution.
+	CommandObserver CommandObserver
 
 	WakeCodes []string
 	WakeGapMS int
@@ -70,8 +82,9 @@ type Controller struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	sender SequenceSender
-	logger *log.Logger
+	sender   SequenceSender
+	logger   *log.Logger
+	observer CommandObserver
 
 	wakeCodes []string
 	wakeGapMS int
@@ -157,8 +170,9 @@ func New(opts Options) *Controller {
 		ctx:    ctx,
 		cancel: cancel,
 
-		sender: sender,
-		logger: logger,
+		sender:   sender,
+		logger:   logger,
+		observer: opts.CommandObserver,
 
 		wakeCodes: append([]string(nil), opts.WakeCodes...),
 		wakeGapMS: opts.WakeGapMS,
@@ -462,8 +476,10 @@ func (c *Controller) worker() {
 				c.logger.Printf("controller: skipping queued %s sequence because playback is active", req.name)
 				continue
 			}
+			started := time.Now()
 			if req.repeatCount > 0 {
 				err := c.sendRepeated(req)
+				c.observeCommand(started, err)
 				c.recordLastCommand(req.name, []string{req.repeatCode}, req.repeatCount, err)
 				continue
 			}
@@ -472,6 +488,7 @@ func (c *Controller) worker() {
 			if err != nil {
 				c.logger.Printf("controller: %s sequence failed: %v", req.name, err)
 			}
+			c.observeCommand(started, err)
 			c.recordLastCommand(req.name, req.codes, 0, err)
 		}
 	}
@@ -500,6 +517,15 @@ func (c *Controller) sendRepeated(req sequenceRequest) error {
 		remaining -= count
 	}
 	return nil
+}
+
+// observeCommand reports a completed execution before it becomes the last
+// command, so a status showing a command implies the observer counted it.
+// Durations use the monotonic clock, independent of Options.Now.
+func (c *Controller) observeCommand(started time.Time, err error) {
+	if c.observer != nil {
+		c.observer.ObserveCommand(err == nil, time.Since(started))
+	}
 }
 
 func (c *Controller) recordLastCommand(action string, codes []string, steps int, err error) {
