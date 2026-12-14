@@ -1,9 +1,6 @@
 package config
 
-import (
-	"fmt"
-	"testing"
-)
+import "testing"
 
 func TestDefaultUsesValidatedHardwareSettings(t *testing.T) {
 	cfg := Default()
@@ -118,25 +115,35 @@ serial_open_delay = 7000
 	}
 }
 
-func TestMetricsPortDefaultsOffAndValidatesRange(t *testing.T) {
-	if port := Default().MetricsPort; port != 0 {
-		t.Fatalf("default MetricsPort = %d, want 0 (disabled)", port)
+func TestMQTTIsOffByDefaultAndRequiresALocalBroker(t *testing.T) {
+	if cfg := Default(); cfg.MQTTBroker != "" || cfg.MQTTUsername != "" || cfg.MQTTPasswordFile != "" {
+		t.Fatalf("default MQTT settings = %q %q %q, want all empty", cfg.MQTTBroker, cfg.MQTTUsername, cfg.MQTTPasswordFile)
 	}
-	for _, port := range []int{1, 9464, 65535} {
-		cfg, err := Parse([]byte(fmt.Sprintf("metrics_port = %d\n", port)))
-		if err != nil {
-			t.Fatalf("metrics_port = %d: %v", port, err)
-		}
-		if cfg.MetricsPort != port {
-			t.Fatalf("MetricsPort = %d, want %d", cfg.MetricsPort, port)
-		}
+	valid := []string{
+		`mqtt_broker = "127.0.0.1:1883"`,
+		`mqtt_broker = "192.168.1.20:8883"`,
+		`mqtt_broker = "[::1]:1883"`,
+		"mqtt_broker = \"10.0.0.2:1883\"\nmqtt_username = \"onkyoctl\"",
+		"mqtt_broker = \"10.0.0.2:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"/etc/onkyoctl/mqtt-password\"",
 	}
-	for _, port := range []int{-1, 65536} {
-		if _, err := Parse([]byte(fmt.Sprintf("metrics_port = %d\n", port))); err == nil {
-			t.Fatalf("metrics_port = %d parsed without error", port)
+	for _, doc := range valid {
+		if _, err := Parse([]byte(doc + "\n")); err != nil {
+			t.Fatalf("%s: %v", doc, err)
 		}
 	}
-	if _, err := Parse([]byte(`metrics_port = "9464"` + "\n")); err == nil {
-		t.Fatalf("string metrics_port parsed without error")
+	invalid := []string{
+		`mqtt_broker = "localhost:1883"`,
+		`mqtt_broker = "8.8.8.8:1883"`,
+		`mqtt_broker = "127.0.0.1"`,
+		`mqtt_broker = "127.0.0.1:0"`,
+		`mqtt_username = "onkyoctl"`,
+		`mqtt_password_file = "/etc/onkyoctl/mqtt-password"`,
+		"mqtt_broker = \"127.0.0.1:1883\"\nmqtt_password_file = \"/etc/onkyoctl/mqtt-password\"",
+		"mqtt_broker = \"127.0.0.1:1883\"\nmqtt_username = \"onkyoctl\"\nmqtt_password_file = \"mqtt-password\"",
+	}
+	for _, doc := range invalid {
+		if _, err := Parse([]byte(doc + "\n")); err == nil {
+			t.Fatalf("%s parsed without error", doc)
+		}
 	}
 }

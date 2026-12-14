@@ -29,7 +29,7 @@ service/
   internal/serialri/
   internal/socketapi/
   internal/bluetooth/
-  internal/metrics/
+  internal/mqttpub/
   configs/config.example.toml
   packaging/systemd/onkyo-controller.service
 ```
@@ -95,7 +95,7 @@ wake_codes = ["0x0D9", "0x020"]
 wake_gap_ms = 200
 ```
 
-`metrics_port` is optional. It defaults to `0`, which serves no metrics; see [Metrics](#metrics).
+[MQTT publishing](#mqtt-publishing) is off by default.
 
 The key rule is that configured wake codes must be discrete or idempotent. Do not use `0x004` for automation because it is a power toggle.
 
@@ -301,23 +301,59 @@ JSON is acceptable on the Debian side; keep the Arduino protocol simple ASCII.
 - Subscribes to BlueZ property changes.
 - Emits controller events for Bluetooth connection and playback transitions.
 
-### Metrics
+### MQTT Publishing
 
-Off by default. Setting `metrics_port` to a port from 1 to 65535 makes the daemon serve `GET /metrics` on `127.0.0.1:<port>` only, from its existing process. There is no other address, path, service or exporter. If the port cannot be bound, the daemon logs one line and runs without metrics. The listener stops with the daemon.
+Set `mqtt_broker` to a loopback or private IP address with a port, as in the
+[example configuration](configs/config.example.toml). The daemon publishes
+over plain TCP using MQTT 5 and the fixed client ID `onkyoctl`. Use a trusted
+network and one instance per broker. Grant the publisher write access to
+the three topics below. The daemon subscribes to nothing.
 
-The response is Prometheus text format 0.0.4 (`Content-Type: text/plain; version=0.0.4; charset=utf-8`), uncompressed, ending with a line feed, with no sample timestamps:
+For password authentication, set `mqtt_username` and `mqtt_password_file`.
+Use an absolute path to a regular file owned by the daemon user with mode
+`0600` or `0400`, a single link and one line. An unreadable password file
+disables publishing and logs a warning.
 
-| Family | Type | Meaning |
+| Topic | Retained | Payload |
 | --- | --- | --- |
-| `process_start_time_seconds` | gauge | When the daemon started, in Unix seconds. Totals reset when it changes. |
-| `command_executions_total{result="success"\|"failure"}` | counter | Completed RI command executions since start. |
-| `command_execution_duration_seconds` | histogram | Time from the worker starting a command to its completion, failures included. Buckets 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and 30 seconds, then `+Inf`. |
+| `onkyoctl/availability` | Yes | `online` on connection, `offline` on shutdown or via the broker's last will |
+| `onkyoctl/state` | Yes | Complete snapshot on connection, on change and every 30 seconds while quiet |
+| `onkyoctl/event` | No | One playback or connection transition or completed command |
 
-One execution is one queued wake, off or volume request the worker sends, however many serial `SEQ` chunks a volume repeat needs. An auto-off skipped because playback resumed, and requests refused before queueing, are not executions. Reading `/metrics` only formats these totals: it sends no command and reads no device.
+Use `observedAtMs` to judge the age of the snapshot. Rapid changes can
+share one snapshot of the latest state. `powerOffAtMs` appears only while
+the timer is pending. `lastCommand` appears after the first command finishes.
 
-Metrics are aggregates only. They carry no command name, codes, steps, sources, times or error text, and the daemon keeps no command history. Current state stays in `onkyoctl status`: AirPlay and Bluetooth activity, the pending power-off and its deadline, and the latest command with its time and outcome. Its JSON and text output are unchanged. Two commands completed between two scrapes add two to the totals while `status` shows only the latest, so individual outcomes need a separate event transport.
+```json
+{"version":1,"observedAtMs":1797076800000,"airPlayPlaying":false,"bluetoothConnected":true,"bluetoothPlaying":false,"powerOffPending":true,"powerOffAtMs":1797076920000,"lastCommand":{"atMs":1797076790000,"ok":true}}
+```
 
-RI is one-way. A `success` means the Arduino acknowledged the sequence, not that the amplifier received it or changed state.
+| Event kind | Possible outcomes |
+| --- | --- |
+| `airplay` | `started`, `stopped` |
+| `bluetooth` | `started`, `stopped` (including a disconnect during playback) |
+| `connection` | `connected`, `disconnected` |
+| `command` | `succeeded`, `failed` |
+
+```json
+{"version":1,"id":"k3j9x0q2m1a-7","occurredAtMs":1797076795000,"kind":"command","outcome":"succeeded"}
+```
+
+Messages use QoS 1. Deduplicate events by `id`. Distinct events can share a
+millisecond. Startup discovery, repeated state callbacks and heartbeats
+generate no transition events. Each completed request produces one command
+event, even if it takes multiple serial chunks. Refused or skipped commands
+produce none. Success means the Arduino acknowledged the sequence. RI
+cannot confirm the amplifier's state.
+
+The controller never waits for the broker. The publisher keeps the latest
+state and a bounded queue of 32 events in memory. An outage or a full queue
+can lose events. Reconnects use backoff from one second to a minute and
+publish a fresh snapshot without replaying past events.
+
+These messages reveal when playback and commands occur. Restrict subscriber
+access accordingly. Payloads omit command names and arguments, device and
+media identifiers, error text and credentials.
 
 ## Systemd Unit
 
@@ -368,7 +404,7 @@ Unit tests should cover:
 - Repeated playback starts send repeated wake sequences.
 - Socket request parsing.
 - BlueZ property parsing for `MediaTransport1.State` and `Device1.Connected`.
-- Metrics: exact exposition bytes, one count per completed execution (chunked repeats once, skipped auto-off never), opt-in loopback listener, bind failure and shutdown.
+- MQTT snapshots, transition identity, queue limits, loss of contact, reconnect and clean shutdown.
 
 Manual validation steps:
 

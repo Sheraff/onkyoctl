@@ -22,5 +22,7 @@ wake_on_playback_start = true
 
 bluetooth_use_transport_state = true
 
-# Serve GET /metrics on 127.0.0.1 at this port. 0 or unset disables it.
-# metrics_port = 9464
+# Publish state and events to a local MQTT broker. Off unless mqtt_broker is set.
+# mqtt_broker = "127.0.0.1:1883"
+# mqtt_username = "onkyoctl"
+# mqtt_password_file = "/etc/onkyoctl/mqtt-password"

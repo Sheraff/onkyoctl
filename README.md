@@ -123,7 +123,7 @@ Implemented service components:
 - `internal/serialri`: serialized Arduino `SEQ` sender with READY handling and response timeouts.
 - `internal/socketapi`: Unix socket server/client and status formatting.
 - `internal/bluetooth`: BlueZ D-Bus watcher for device connection and transport state changes.
-- `internal/metrics`: optional loopback `GET /metrics` with aggregate command counts and durations, off unless `metrics_port` is set.
+- `internal/mqttpub` publishes [state, availability and events](service/IMPLEMENTATION_PLAN.md#mqtt-publishing) over MQTT when you set `mqtt_broker`.
 
 ## Implemented Firmware
 

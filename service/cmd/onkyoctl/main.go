@@ -21,15 +21,12 @@ import (
 	"onkyoctl/service/internal/bluetooth"
 	"onkyoctl/service/internal/config"
 	"onkyoctl/service/internal/controller"
-	"onkyoctl/service/internal/metrics"
+	"onkyoctl/service/internal/mqttpub"
 	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
 )
 
 var readBuildInfo = debug.ReadBuildInfo
-
-// processStart is reported as process_start_time_seconds.
-var processStart = time.Now()
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -151,11 +148,11 @@ func serve(configPath string) error {
 	})
 	defer serialClient.Close()
 
-	observer, stopMetrics := startMetrics(cfg.MetricsPort, logger)
-	defer stopMetrics()
-
 	ctlOpts := controller.OptionsFromConfig(cfg, serialClient, logger)
-	ctlOpts.CommandObserver = observer
+	publisher := newPublisher(cfg, logger)
+	if publisher != nil {
+		ctlOpts.Observer = publisher
+	}
 	ctl := controller.New(ctlOpts)
 	defer ctl.Close()
 
@@ -164,6 +161,13 @@ func serve(configPath string) error {
 
 	var watcher *bluetooth.Watcher
 	var wg sync.WaitGroup
+	if publisher != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			publisher.Run(ctx)
+		}()
+	}
 	if cfg.BluetoothUseTransportState || cfg.WakeOnBluetoothConnect {
 		watcher = &bluetooth.Watcher{
 			Handler:           ctl,
@@ -197,26 +201,23 @@ func serve(configPath string) error {
 	return nil
 }
 
-// startMetrics serves GET /metrics on 127.0.0.1:port when port is non-zero.
-// A bind failure is logged and leaves the daemon running without metrics.
-func startMetrics(port int, logger *log.Logger) (controller.CommandObserver, func()) {
-	if port == 0 {
-		return nil, func() {}
+// newPublisher returns nil when mqtt_broker is unset. An unreadable
+// password file is logged and leaves the daemon running without MQTT.
+func newPublisher(cfg config.Config, logger *log.Logger) *mqttpub.Publisher {
+	if cfg.MQTTBroker == "" {
+		return nil
 	}
-	rec := metrics.NewRecorder(processStart)
-	srv, err := metrics.Listen(port, rec)
-	if err != nil {
-		logger.Printf("metrics endpoint disabled: %v", err)
-		return nil, func() {}
-	}
-	logger.Printf("metrics endpoint listening on http://%s/metrics", srv.Addr())
-	return rec, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			logger.Printf("metrics endpoint shutdown: %v", err)
+	opts := mqttpub.Options{Broker: cfg.MQTTBroker, Username: cfg.MQTTUsername, Logger: logger}
+	if cfg.MQTTPasswordFile != "" {
+		password, err := mqttpub.ReadPasswordFile(cfg.MQTTPasswordFile)
+		if err != nil {
+			logger.Printf("mqtt publishing disabled: %v", err)
+			return nil
 		}
+		opts.Password = password
 	}
+	logger.Printf("mqtt publishing to %s", cfg.MQTTBroker)
+	return mqttpub.New(opts)
 }
 
 func sendClientRequest(req socketapi.Request, wantsStatus bool, jsonOutput bool, socketPath string, stdout io.Writer) error {

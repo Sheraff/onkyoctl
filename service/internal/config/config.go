@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -39,8 +40,10 @@ type Config struct {
 
 	BluetoothUseTransportState bool `toml:"bluetooth_use_transport_state"`
 
-	// MetricsPort enables GET /metrics on 127.0.0.1 at this port. 0 disables it.
-	MetricsPort int `toml:"metrics_port"`
+	// MQTT publishing is off unless MQTTBroker is set.
+	MQTTBroker       string `toml:"mqtt_broker"`
+	MQTTUsername     string `toml:"mqtt_username"`
+	MQTTPasswordFile string `toml:"mqtt_password_file"`
 }
 
 func Default() Config {
@@ -108,8 +111,8 @@ func (c *Config) Validate() error {
 	if c.SerialOpenDelayMS <= 0 {
 		return fmt.Errorf("serial_open_delay_ms must be positive because serial startup requires READY")
 	}
-	if c.MetricsPort < 0 || c.MetricsPort > 65535 {
-		return fmt.Errorf("metrics_port must be between 1 and 65535, or 0 to disable")
+	if err := c.validateMQTT(); err != nil {
+		return err
 	}
 	if c.PowerOffDelaySeconds < 0 {
 		return fmt.Errorf("power_off_delay_seconds must not be negative")
@@ -150,6 +153,30 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("max_volume_steps must be positive")
 	}
 
+	return nil
+}
+
+// validateMQTT accepts only a loopback or private IP literal broker, so the
+// daemon never resolves names or publishes beyond the local network.
+func (c *Config) validateMQTT() error {
+	if c.MQTTBroker == "" {
+		if c.MQTTUsername != "" || c.MQTTPasswordFile != "" {
+			return fmt.Errorf("mqtt_username and mqtt_password_file require mqtt_broker")
+		}
+		return nil
+	}
+	broker, err := netip.ParseAddrPort(c.MQTTBroker)
+	if err != nil || broker.Port() == 0 || !(broker.Addr().IsLoopback() || broker.Addr().IsPrivate()) {
+		return fmt.Errorf("mqtt_broker must be a loopback or private IP address with a port, such as 127.0.0.1:1883")
+	}
+	if c.MQTTPasswordFile != "" {
+		if c.MQTTUsername == "" {
+			return fmt.Errorf("mqtt_password_file requires mqtt_username")
+		}
+		if !filepath.IsAbs(c.MQTTPasswordFile) {
+			return fmt.Errorf("mqtt_password_file must be absolute: %s", c.MQTTPasswordFile)
+		}
+	}
 	return nil
 }
 

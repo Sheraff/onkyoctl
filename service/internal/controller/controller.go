@@ -19,21 +19,27 @@ type SequenceSender interface {
 	SendSequence(ctx context.Context, gapMS int, codes []string) error
 }
 
-// CommandObserver is told about each completed command execution: one call
-// per queued request the worker sends, however many serial chunks it took,
-// with whether it succeeded and how long it took. Skipped requests and
-// requests rejected before queueing are not executions. Observers must be
-// safe for concurrent use and must not block.
-type CommandObserver interface {
-	ObserveCommand(ok bool, duration time.Duration)
+// Event is a state transition or a completed command reported to an Observer.
+type Event struct {
+	Kind    string // "airplay", "bluetooth", "connection" or "command"
+	Outcome string // started/stopped, connected/disconnected or succeeded/failed
+	At      time.Time
+}
+
+// Observer receives the status after every change, in order, with the
+// transitions that change caused (often none, such as a timer update). It
+// is called with the controller lock held, so it must not block or call
+// back into the controller.
+type Observer interface {
+	Observe(Status, []Event)
 }
 
 type Options struct {
 	Sender SequenceSender
 	Logger *log.Logger
 
-	// CommandObserver, when set, receives every completed execution.
-	CommandObserver CommandObserver
+	// Observer, when set, is told the initial status and every change.
+	Observer Observer
 
 	WakeCodes []string
 	WakeGapMS int
@@ -84,7 +90,7 @@ type Controller struct {
 
 	sender   SequenceSender
 	logger   *log.Logger
-	observer CommandObserver
+	observer Observer
 
 	wakeCodes []string
 	wakeGapMS int
@@ -172,7 +178,7 @@ func New(opts Options) *Controller {
 
 		sender:   sender,
 		logger:   logger,
-		observer: opts.CommandObserver,
+		observer: opts.Observer,
 
 		wakeCodes: append([]string(nil), opts.WakeCodes...),
 		wakeGapMS: opts.WakeGapMS,
@@ -193,6 +199,9 @@ func New(opts Options) *Controller {
 		nowFunc:   nowFunc,
 		queue:     make(chan sequenceRequest, 32),
 	}
+	c.mu.Lock()
+	c.notifyLocked()
+	c.mu.Unlock()
 	c.wg.Add(1)
 	go c.worker()
 	return c
@@ -215,6 +224,10 @@ func (c *Controller) Close() {
 func (c *Controller) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.statusLocked()
+}
+
+func (c *Controller) statusLocked() Status {
 	status := Status{
 		AirPlayPlaying:     c.airPlayPlaying,
 		BluetoothConnected: c.bluetoothConnected,
@@ -245,9 +258,14 @@ func (c *Controller) AirPlayPlaybackStart() error {
 	if c.closed {
 		return ErrClosed
 	}
+	var events []Event
+	if !c.airPlayPlaying {
+		events = append(events, c.eventLocked("airplay", "started"))
+	}
 	c.airPlayPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: AirPlay playback started")
+	c.notifyLocked(events...)
 	if c.wakeOnPlaybackStart {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -260,22 +278,47 @@ func (c *Controller) AirPlayInactive() error {
 	if c.closed {
 		return ErrClosed
 	}
+	var events []Event
+	if c.airPlayPlaying {
+		events = append(events, c.eventLocked("airplay", "stopped"))
+	}
 	c.airPlayPlaying = false
 	c.logger.Printf("controller: AirPlay inactive")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked(events...)
 	return nil
 }
 
 func (c *Controller) BluetoothConnected() error {
+	return c.connectBluetooth(true)
+}
+
+// BluetoothFoundAtStartup applies a device that was already connected,
+// and possibly playing, when the Bluetooth watcher started. It acts like
+// BluetoothConnected or BluetoothPlaybackStart, including the wake, but
+// reports no transition: the change happened before the daemon knew.
+func (c *Controller) BluetoothFoundAtStartup(playing bool) error {
+	if playing {
+		return c.startBluetoothPlayback(false)
+	}
+	return c.connectBluetooth(false)
+}
+
+func (c *Controller) connectBluetooth(report bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
+	var events []Event
+	if report && !c.bluetoothConnected {
+		events = append(events, c.eventLocked("connection", "connected"))
+	}
 	c.bluetoothConnected = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth connected")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked(events...)
 	if c.wakeOnBluetoothConnect {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -288,24 +331,44 @@ func (c *Controller) BluetoothDisconnected() error {
 	if c.closed {
 		return ErrClosed
 	}
+	var events []Event
+	if c.bluetoothPlaying {
+		events = append(events, c.eventLocked("bluetooth", "stopped"))
+	}
+	if c.bluetoothConnected {
+		events = append(events, c.eventLocked("connection", "disconnected"))
+	}
 	c.bluetoothConnected = false
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth disconnected")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked(events...)
 	return nil
 }
 
 func (c *Controller) BluetoothPlaybackStart() error {
+	return c.startBluetoothPlayback(true)
+}
+
+func (c *Controller) startBluetoothPlayback(report bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClosed
 	}
 	wasPlaying := c.bluetoothPlaying
+	var events []Event
+	if report && !c.bluetoothConnected {
+		events = append(events, c.eventLocked("connection", "connected"))
+	}
+	if report && !wasPlaying {
+		events = append(events, c.eventLocked("bluetooth", "started"))
+	}
 	c.bluetoothConnected = true
 	c.bluetoothPlaying = true
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: Bluetooth playback started")
+	c.notifyLocked(events...)
 	if c.wakeOnPlaybackStart && !wasPlaying {
 		return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 	}
@@ -318,9 +381,14 @@ func (c *Controller) BluetoothInactive() error {
 	if c.closed {
 		return ErrClosed
 	}
+	var events []Event
+	if c.bluetoothPlaying {
+		events = append(events, c.eventLocked("bluetooth", "stopped"))
+	}
 	c.bluetoothPlaying = false
 	c.logger.Printf("controller: Bluetooth playback inactive")
 	c.startPowerOffTimerIfInactiveLocked()
+	c.notifyLocked(events...)
 	return nil
 }
 
@@ -332,6 +400,7 @@ func (c *Controller) Wake() error {
 	}
 	c.cancelPowerOffTimerLocked()
 	c.logger.Printf("controller: manual wake requested")
+	c.notifyLocked()
 	return c.enqueueLocked("wake", c.wakeGapMS, c.wakeCodes)
 }
 
@@ -425,6 +494,7 @@ func (c *Controller) powerOffTimerExpired(gen uint64) {
 	c.powerOffTimer = nil
 	c.powerOffAt = time.Time{}
 	c.powerOffPending = false
+	c.notifyLocked()
 	if c.airPlayPlaying || c.bluetoothPlaying {
 		c.logger.Printf("controller: power-off timer expired but playback is active")
 		return
@@ -476,10 +546,8 @@ func (c *Controller) worker() {
 				c.logger.Printf("controller: skipping queued %s sequence because playback is active", req.name)
 				continue
 			}
-			started := time.Now()
 			if req.repeatCount > 0 {
 				err := c.sendRepeated(req)
-				c.observeCommand(started, err)
 				c.recordLastCommand(req.name, []string{req.repeatCode}, req.repeatCount, err)
 				continue
 			}
@@ -488,7 +556,6 @@ func (c *Controller) worker() {
 			if err != nil {
 				c.logger.Printf("controller: %s sequence failed: %v", req.name, err)
 			}
-			c.observeCommand(started, err)
 			c.recordLastCommand(req.name, req.codes, 0, err)
 		}
 	}
@@ -519,15 +586,6 @@ func (c *Controller) sendRepeated(req sequenceRequest) error {
 	return nil
 }
 
-// observeCommand reports a completed execution before it becomes the last
-// command, so a status showing a command implies the observer counted it.
-// Durations use the monotonic clock, independent of Options.Now.
-func (c *Controller) observeCommand(started time.Time, err error) {
-	if c.observer != nil {
-		c.observer.ObserveCommand(err == nil, time.Since(started))
-	}
-}
-
 func (c *Controller) recordLastCommand(action string, codes []string, steps int, err error) {
 	cmd := &LastCommand{
 		Action: action,
@@ -539,9 +597,24 @@ func (c *Controller) recordLastCommand(action string, codes []string, steps int,
 	if err != nil {
 		cmd.Error = err.Error()
 	}
+	outcome := "succeeded"
+	if err != nil {
+		outcome = "failed"
+	}
 	c.mu.Lock()
 	c.lastCommand = cmd
+	c.notifyLocked(Event{Kind: "command", Outcome: outcome, At: cmd.At})
 	c.mu.Unlock()
+}
+
+func (c *Controller) eventLocked(kind, outcome string) Event {
+	return Event{Kind: kind, Outcome: outcome, At: c.nowFunc()}
+}
+
+func (c *Controller) notifyLocked(events ...Event) {
+	if c.observer != nil {
+		c.observer.Observe(c.statusLocked(), events)
+	}
 }
 
 func (c *Controller) playbackActive() bool {

@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"onkyoctl/service/internal/config"
 	"onkyoctl/service/internal/controller"
 	"onkyoctl/service/internal/serialri"
 	"onkyoctl/service/internal/socketapi"
@@ -626,93 +624,27 @@ func (s *cliRecordingSender) wait(t *testing.T) []string {
 	}
 }
 
-func TestStartMetricsDisabledByDefault(t *testing.T) {
+func TestNewPublisherIsOffByDefaultAndSurvivesBadPasswordFile(t *testing.T) {
 	var logs bytes.Buffer
-	observer, stop := startMetrics(0, log.New(&logs, "", 0))
-	defer stop()
-	if observer != nil {
-		t.Fatalf("observer = %#v, want nil when metrics_port is 0", observer)
-	}
-	if logs.Len() != 0 {
-		t.Fatalf("logs = %q, want none", logs.String())
-	}
-}
-
-func TestStartMetricsServesLoopbackAndStops(t *testing.T) {
-	port := freeLoopbackPort(t)
-	var logs bytes.Buffer
-	observer, stop := startMetrics(port, log.New(&logs, "", 0))
-	if observer == nil {
-		t.Fatalf("observer = nil; logs %q", logs.String())
-	}
-	observer.ObserveCommand(true, 300*time.Millisecond)
-	observer.ObserveCommand(false, 4*time.Second)
-
-	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
-	resp, err := http.Get(url)
-	if err != nil {
-		t.Fatalf("GET %s: %v", url, err)
-	}
-	body, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatalf("read body: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/plain; version=0.0.4; charset=utf-8" {
-		t.Fatalf("status %d content-type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
-	}
-	for _, want := range []string{
-		"command_executions_total{result=\"success\"} 1\n",
-		"command_executions_total{result=\"failure\"} 1\n",
-		"command_execution_duration_seconds_count 2\n",
-	} {
-		if !strings.Contains(string(body), want) {
-			t.Fatalf("body missing %q:\n%s", want, body)
-		}
-	}
-	if strings.Contains(logs.String(), "command_") {
-		t.Fatalf("logs contain measurements: %q", logs.String())
+	logger := log.New(&logs, "", 0)
+	if p := newPublisher(config.Default(), logger); p != nil || logs.Len() != 0 {
+		t.Fatalf("default config: publisher %v, logs %q, want none", p, logs.String())
 	}
 
-	stop()
-	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
-		conn.Close()
-		t.Fatalf("metrics listener still accepting after stop")
+	cfg := config.Default()
+	cfg.MQTTBroker = "127.0.0.1:1883"
+	cfg.MQTTUsername = "onkyoctl"
+	cfg.MQTTPasswordFile = filepath.Join(t.TempDir(), "missing")
+	if p := newPublisher(cfg, logger); p != nil || !strings.Contains(logs.String(), "mqtt publishing disabled") {
+		t.Fatalf("missing password file: publisher %v, logs %q, want disabled notice", p, logs.String())
 	}
-}
 
-func TestStartMetricsBindFailureKeepsDaemonRunning(t *testing.T) {
-	busy, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	cfg.MQTTPasswordFile = filepath.Join(t.TempDir(), "password")
+	if err := os.WriteFile(cfg.MQTTPasswordFile, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	defer busy.Close()
-	port := busy.Addr().(*net.TCPAddr).Port
-
-	var logs bytes.Buffer
-	observer, stop := startMetrics(port, log.New(&logs, "", 0))
-	defer stop()
-	if observer != nil {
-		t.Fatalf("observer = %#v, want nil after bind failure", observer)
+	logs.Reset()
+	if p := newPublisher(cfg, logger); p == nil || strings.Contains(logs.String(), "s3cret") {
+		t.Fatalf("valid config: publisher %v, logs %q", p, logs.String())
 	}
-	if !strings.Contains(logs.String(), "metrics endpoint disabled") {
-		t.Fatalf("logs = %q, want bind failure notice", logs.String())
-	}
-	// The controller still works without an observer.
-	ctl := controller.New(controller.Options{WakeCodes: []string{"0x0D9"}, CommandObserver: observer})
-	defer ctl.Close()
-	if err := ctl.Wake(); err != nil {
-		t.Fatalf("Wake without metrics: %v", err)
-	}
-}
-
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
 }
